@@ -10,19 +10,23 @@ import re
 import subprocess
 import sys
 import tempfile
-SOURCE_BASE = "ce8553dfceb8416f7b4272dea57b91c2cc1a9f78"
-SOURCE = "afad5c9e6fbb25d7cbd53d58033da912ea096ddc"
-APP_TREE = "a0e4b4878818255cfed9a47eb1069132348d544e"
-BASE_APP_TREE = "5ef88f4b60f6d1e95c4f069368984e0ee8dbe2d4"
-CORE_TREE = "06e27eff5bf10347fe43a1178a589d0a59f40470"
+SOURCE_BASE = "afad5c9e6fbb25d7cbd53d58033da912ea096ddc"
+SOURCE = "6080c78ec2ff94d45a7706b904c9b71615ac309e"
+APP_TREE = "9dcf84663d01235c85653baa78f708d199bab107"
+BASE_APP_TREE = "a0e4b4878818255cfed9a47eb1069132348d544e"
+CORE_TREE = "f15067f84cf1015d142b309663842ed1bba97071"
 SIGNER_SHA = "ead74c3e3ca0938bdff58d4f09448ece01ac790388fda946bdc2e986f33d2e14"
 SOURCE_CHANGES = (
     '.github/workflows/loop-picture-recovery.yml',
+    'ios/OfflineTikTokPlayer/Playback/ContinuousAudioPlayer.swift',
     'ios/OfflineTikTokPlayer/Playback/PlaybackService.swift',
-    'ios/OfflineTikTokPlayer/UI/FeedView.swift',
-    'ios/OfflineTikTokPlayer/UI/LibraryView.swift',
-    'ios/PlayerCore/Sources/PlayerCore/PersonalLibrary.swift',
-    'ios/PlayerCore/Tests/PlayerCoreTests/PersonalLibraryTests.swift',
+    'ios/OfflineTikTokPlayer/Playback/SpeakerAudioMix.swift',
+    'ios/OfflineTikTokPlayerTests/AudioOutputContinuityTests.swift',
+    'ios/OfflineTikTokPlayerTests/SpeakerAudioTests.swift',
+    'ios/PlayerCore/Sources/PlayerCore/SpeakerAudioProcessor.swift',
+    'ios/PlayerCore/Tests/PlayerCoreTests/SpeakerAudioProcessorTests.swift',
+    'pc-helper/offline_tiktok/stream_quality.py',
+    'pc-helper/tests/test_stream_quality.py',
 )
 REPOSITORY = "Galaxybigbird/OfflineTikTokPlayer-public"
 SECRETS = ("APPLE_CERTIFICATE_BASE64", "APPLE_CERTIFICATE_PASSWORD",
@@ -242,8 +246,9 @@ NATIVE_PROOFS = (
     (44491036531, "c5f91b1e6d8a08e3ca80dadd786ed63ee6208aaf", ".github/workflows/loop-picture-recovery.yml", "codex/personal-playback-verified"),
     (44679911846, "05c050661162801d911254582f94d7f778ad4b76", ".github/workflows/loop-picture-recovery.yml", "codex/restore-video-queue"),
     (44717676441, "7d30dccbdaf8d909c1076c26e300f79bff3192ad", ".github/workflows/loop-picture-recovery.yml", "codex/verify-current-player-startup"),
-    (45126640664, SOURCE_BASE, ".github/workflows/loop-picture-recovery.yml", "codex/smooth-video-fix"),
-    (45216759712, SOURCE, ".github/workflows/loop-picture-recovery.yml", "codex/library-ui-overhaul"),
+    (45126640664, "ce8553dfceb8416f7b4272dea57b91c2cc1a9f78", ".github/workflows/loop-picture-recovery.yml", "codex/smooth-video-fix"),
+    (45216759712, SOURCE_BASE, ".github/workflows/loop-picture-recovery.yml", "codex/library-ui-overhaul"),
+    (46402459138, SOURCE, ".github/workflows/loop-picture-recovery.yml", "fix/audio-silence-recovery"),
 )
 
 
