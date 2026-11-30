@@ -600,14 +600,17 @@ final class PlaybackService: NSObject {
     @ObservationIgnored private var lastOutputInspection: (timeline: ContinuousPictureInPicture.ActiveTimelineReceipt, time: Double)?
     private struct AudioProgress {
         let request: Int, token: Int, selectionVersion: Int
-        let visit: Int64, frame: Int64
+        let visit: Int64, frame: Int64, underrunFrames: Int64
         let since: Double
     }
     @ObservationIgnored private var audioProgress: AudioProgress?
+    @ObservationIgnored private var audioStarvationSince: (request: Int, token: Int, since: Double)?
     @ObservationIgnored private var audioCommand = UUID()
     @ObservationIgnored private var audioRecoveryNeeded = false
+    @ObservationIgnored private var audioRecoveryForceRestart = false
     @ObservationIgnored private var audioRecoveryAfter = 0.0
     @ObservationIgnored private var audioRecoveryAttempt = 0
+    @ObservationIgnored private var nativeSilenceSince: (request: Int, item: ObjectIdentifier, since: Double)?
     private static let audioRecoveryMessage = "Waiting for audio to become available…"
     private struct AudioRecoveryOwner: Equatable {
         let command: UUID, request: Int, mediaID: String?
@@ -1023,7 +1026,7 @@ final class PlaybackService: NSObject {
         if displayedVideoMediaID != queue.currentID { displayedVideoMediaID = nil }
         continuousPiP.beginReadinessUpdates()
         defer { continuousPiP.endReadinessUpdates() }
-        pendingAudioSeek = nil; nativeSeekTicket = nil; completePiPSkip()
+        pendingAudioSeek = nil; nativeSeekTicket = nil; nativeSilenceSince = nil; completePiPSkip()
         videoClockSyncActive = nil
         pendingInitialClockBinding = nil; statusHandledGeneration = nil
         pausedExplicitVisitOwnership = nil
@@ -1194,6 +1197,12 @@ final class PlaybackService: NSObject {
                             // A remote asset can stop answering during track inspection,
                             // before an AVPlayerItem has been installed to report a stall.
                             self.armStallRecovery(waitingForRemoteItem: true)
+                        }
+                        if self.speakerAudio.needsPreparation(for: playerItem) {
+                            // Configure audioMix before AVQueuePlayer enqueue so play()
+                            // never mutates audioMix mid-stream on an active item.
+                            await self.speakerAudio.prepare(playerItem, within: .milliseconds(100))
+                            guard !Task.isCancelled, self.generation == request else { return }
                         }
                     }
                     // Prepared PCM starts first; streamed audio starts when the native item is ready.
@@ -1483,8 +1492,14 @@ final class PlaybackService: NSObject {
                         self.readyGeneration = request
                         self.clock.updateDuration(playerItem.duration.seconds)
                         self.isLoading = false; self.audioLoadingID = nil
+                        if self.speakerAudio.needsPreparation(for: playerItem) {
+                            // Tracks are already loaded at .readyToPlay; attach the tap
+                            // before player.play() starts CoreAudio rather than mid-stream.
+                            await self.speakerAudio.prepare(playerItem, within: .milliseconds(150))
+                        }
+                        guard !Task.isCancelled, self.generation == request,
+                              self.observedItem === playerItem, self.player.currentItem === playerItem else { return }
                         self.refreshAudioProcessing()
-                        guard self.generation == request, self.observedItem === playerItem else { return }
                         self.recordPlaybackEvent("itemReady")
                         if position > 0 || rewind { self.seekNativeAudio(position) }
                         else { self.restoreNativePresentation() }
@@ -1982,6 +1997,10 @@ final class PlaybackService: NSObject {
                         await self.prepareWarmAudio(id: next.id, url: url, normalizationGainDB: next.normalizationGainDB,
                             mastered: preparedSource.mastered)
                     }
+                    if (!local || self.nativeAudioFallbackIDs.contains(next.id)),
+                       self.speakerAudio.needsPreparation(for: playerItem) {
+                        await self.speakerAudio.prepare(playerItem)
+                    }
                     guard !Task.isCancelled, self.generation == request, self.warmRevision == revision else { return }
                     #if DEBUG
                     let videoPreparation = try? await self.buffer.debugPrepareVideoResource(for: playerItem)
@@ -2051,6 +2070,10 @@ final class PlaybackService: NSObject {
                     await self.prepareWarmAudio(id: previous.id, url: url, normalizationGainDB: previous.normalizationGainDB,
                         mastered: preparedSource.mastered)
                 }
+                if (!local || self.nativeAudioFallbackIDs.contains(previous.id)),
+                   self.speakerAudio.needsPreparation(for: item) {
+                    await self.speakerAudio.prepare(item)
+                }
                 guard !Task.isCancelled, self.generation == request, self.warmRevision == revision else { return }
                 #if DEBUG
                 let videoPreparation = try? await self.buffer.debugPrepareVideoResource(for: item)
@@ -2090,11 +2113,11 @@ final class PlaybackService: NSObject {
         }
     }
 
-    private func resumeContinuousAudio() {
+    private func resumeContinuousAudio(forceRestart: Bool = false) {
         guard intent.canPlay, audioLoadingID == nil, continuousAudio.isSelected,
               continuousAudio.selectedID == queue.currentID else { return }
         let owner = audioRecoveryOwner
-        do { try continuousAudio.setPlaying(true) }
+        do { try continuousAudio.setPlaying(true, forceRestart: forceRestart) }
         catch {
             guard ownsAudioRecovery(owner, includingControl: false) else { return }
             transferInitialClockBinding(retainActivation: true)
@@ -2120,8 +2143,9 @@ final class PlaybackService: NSObject {
 
     @discardableResult private func beginAudioCommand() -> UUID {
         audioCommand = UUID()
-        audioRecoveryNeeded = false; audioRecoveryAfter = 0; audioRecoveryAttempt = 0
-        audioProgress = nil
+        audioRecoveryNeeded = false; audioRecoveryForceRestart = false
+        audioRecoveryAfter = 0; audioRecoveryAttempt = 0
+        audioProgress = nil; audioStarvationSince = nil; nativeSilenceSince = nil
         if message == Self.audioRecoveryMessage { message = nil }
         return audioCommand
     }
@@ -2136,32 +2160,35 @@ final class PlaybackService: NSObject {
     /// The prepared PCM sources, renderer cursor and video transition path survive.
     private func retryAudioOutputIfNeeded() -> Bool {
         guard intent.wantsToPlay, !intent.isInterrupted else {
-            audioRecoveryNeeded = false; return false
+            audioRecoveryNeeded = false; audioRecoveryForceRestart = false; return false
         }
         guard audioRecoveryNeeded || !intent.canPlay, audioLoadingID == nil,
               current != nil, usesNativeAudio || (continuousAudio.isSelected && continuousAudio.selectedID == queue.currentID) else { return false }
         let now = ProcessInfo.processInfo.systemUptime
         guard now >= audioRecoveryAfter else { return false }
         let owner = audioRecoveryOwner
+        let forceRestart = audioRecoveryForceRestart
         audioRecoveryNeeded = false
+        audioRecoveryForceRestart = false
         audioRecoveryAfter = now + Double(1 << min(3, audioRecoveryAttempt))
         audioRecoveryAttempt = min(3, audioRecoveryAttempt + 1)
         guard activateAudio() else {
             if ownsAudioRecovery(owner, includingControl: false), intent.wantsToPlay, !intent.isInterrupted {
                 audioRecoveryNeeded = true
+                audioRecoveryForceRestart = forceRestart
             }
             return true
         }
         guard ownsAudioRecovery(owner), intent.canPlay else { return true }
         if usesNativeAudio { restoreNativePresentation() }
         else {
-            resumeContinuousAudio()
+            resumeContinuousAudio(forceRestart: forceRestart)
             guard ownsAudioRecovery(owner, includingControl: false), intent.canPlay else { return true }
             if videoAllowed { player.play() }
         }
         guard ownsAudioRecovery(owner, includingControl: false) else { return true }
         if message == Self.audioRecoveryMessage { message = nil }
-        audioProgress = nil
+        audioProgress = nil; audioStarvationSince = nil; nativeSilenceSince = nil
         recordDiagnostic(.rendererStarted)
         recordPlaybackEvent("audioOutputRecovery")
         return true
@@ -2223,16 +2250,18 @@ final class PlaybackService: NSObject {
         guard intent.canPlay, !usesNativeAudio, audioLoadingID == nil,
               continuousAudio.isSelected, continuousAudio.selectedID == queue.currentID,
               !sample.ended || continuousAudio.isSelectionPending(in: sample) else {
-            audioProgress = nil; return false
+            audioProgress = nil; audioStarvationSince = nil; return false
         }
         let now = ProcessInfo.processInfo.systemUptime
         let current = AudioProgress(request: generation, token: sample.token,
-            selectionVersion: sample.selectionVersion, visit: sample.visit, frame: sample.frame, since: now)
-        guard let previous = audioProgress else { audioProgress = current; return false }
+            selectionVersion: sample.selectionVersion, visit: sample.visit, frame: sample.frame,
+            underrunFrames: sample.underrunFrames, since: now)
+        guard let previous = audioProgress else { audioProgress = current; audioStarvationSince = nil; return false }
         let sameOwner = previous.request == current.request && previous.token == current.token
             && previous.selectionVersion == current.selectionVersion
         if !sameOwner || previous.visit != current.visit || previous.frame != current.frame {
             audioProgress = current
+            audioStarvationSince = nil
             let advanced = sameOwner && (current.visit > previous.visit
                 || (current.visit == previous.visit && current.frame > previous.frame))
             if advanced, audioRecoveryAttempt > 0, !audioRecoveryNeeded {
@@ -2249,10 +2278,56 @@ final class PlaybackService: NSObject {
         let running = continuousAudio.graph.engine.isRunning
         guard ownsAudioRecovery(owner) else { return true }
         if !running {
+            audioStarvationSince = nil
             requestAudioOutputRecovery()
             return retryAudioOutputIfNeeded()
         }
-        return false
+        if sample.underrunFrames > previous.underrunFrames,
+           sample.token > 0, !continuousAudio.isSelectionPending(in: sample) {
+            // Transient decoder/seek refill stalls can briefly starve the ring;
+            // only fall back to native audio after 4 continuous seconds of silence.
+            if let started = audioStarvationSince, started.request == generation, started.token == sample.token {
+                guard now - started.since >= 4 else { return false }
+                audioStarvationSince = nil
+                handleDecodeFailure(token: sample.token)
+                return true
+            }
+            audioStarvationSince = (generation, sample.token, previous.since)
+            return false
+        }
+        audioStarvationSince = nil
+        guard !continuousAudio.graph.engine.isInManualRenderingMode else { return false }
+        // CoreAudio HAL can leave engine.isRunning == true after a route/session
+        // glitch while render callbacks stop firing. Force a clean stop/prepare/start.
+        audioRecoveryForceRestart = true
+        requestAudioOutputRecovery()
+        return retryAudioOutputIfNeeded()
+    }
+
+    private func recoverUnexpectedNativeAudioStop() -> Bool {
+        guard usesNativeAudio, intent.canPlay, !intent.isInterrupted,
+              audioLoadingID == nil, nativeSeekTicket == nil, readyGeneration == generation,
+              let item = observedItem, player.currentItem === item,
+              item.status == .readyToPlay else {
+            nativeSilenceSince = nil; return false
+        }
+        guard player.timeControlStatus == .paused, player.rate == 0 else {
+            nativeSilenceSince = nil; return false
+        }
+        let position = item.currentTime().seconds
+        if clock.duration > 0, position.isFinite, position >= clock.duration - 0.1 {
+            nativeSilenceSince = nil; return false
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let itemID = ObjectIdentifier(item)
+        guard let previous = nativeSilenceSince, previous.request == generation, previous.item == itemID else {
+            nativeSilenceSince = (generation, itemID, now)
+            return false
+        }
+        guard now - previous.since >= 1 else { return false }
+        nativeSilenceSince = (generation, itemID, now)
+        requestAudioOutputRecovery()
+        return retryAudioOutputIfNeeded()
     }
 
     private func sampleContinuousAudio(handleEnd: Bool = true) {
@@ -2261,7 +2336,11 @@ final class PlaybackService: NSObject {
         defer { continuousPiP.endReadinessUpdates() }
         if retryAudioOutputIfNeeded() { return }
         continuousAudio.settlePausedState()
-        guard !usesNativeAudio, audioLoadingID == nil else { return }
+        if usesNativeAudio {
+            _ = recoverUnexpectedNativeAudioStop()
+            return
+        }
+        guard audioLoadingID == nil else { return }
         let sample = continuousAudio.snapshot
         if recoverUnexpectedAudioStop(sample) { return }
         // A natural boundary can publish an older visit after a selection is
@@ -3651,6 +3730,9 @@ final class PlaybackService: NSObject {
             MainActor.assumeIsolated {
                 guard let self, note.object as? AVAudioEngine === self.continuousAudio.graph.engine else { return }
                 self.recordDiagnostic(.rendererStopped)
+                if self.continuousAudio.graph.engine.isRunning, !self.continuousAudio.graph.engine.isInManualRenderingMode {
+                    self.audioRecoveryForceRestart = true
+                }
                 self.requestAudioOutputRecovery()
             }
         })

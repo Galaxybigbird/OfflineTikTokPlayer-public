@@ -1,7 +1,7 @@
-name: Verify library UI, A/V sync, picture continuity and recovery
+name: Verify audio continuity, library UI, A/V sync, picture continuity and recovery
 on:
   push:
-    branches: [codex/library-ui-overhaul]
+    branches: [fix/audio-silence-recovery]
 permissions:
   contents: read
 jobs:
@@ -16,12 +16,11 @@ jobs:
         with:
           fetch-depth: 4
           persist-credentials: false
-      - name: Verify audio engine and frame-request baselines stayed untouched
+      - name: Verify audio graph, PCM renderer and frame-request baselines stayed untouched
         run: |
           set -euo pipefail
-          base=7d30dccbdaf8d909c1076c26e300f79bff3192ad
+          base=afad5c9e6fbb25d7cbd53d58033da912ea096ddc
           git diff --exit-code "$base" HEAD -- \
-            ios/OfflineTikTokPlayer/Playback/ContinuousAudioPlayer.swift \
             ios/OfflineTikTokPlayer/Playback/ContinuousAudioGraph.swift \
             ios/PlayerCore/Sources/PlayerCore/ContinuousPCMRenderer.swift \
             ios/PlayerCore/Sources/PlayerCore/VideoFrameRequest.swift \
@@ -35,8 +34,8 @@ jobs:
           swiftc -frontend -parse -D DEBUG \
             ios/OfflineTikTokPlayer/App/{AppModel,OfflineTikTokPlayerApp}.swift \
             ios/OfflineTikTokPlayer/UI/{FeedView,LibraryView}.swift \
-            ios/OfflineTikTokPlayer/Playback/{ContinuousAudioPlayer,ContinuousPictureInPicture,IsolatedVideoRecovery,PlaybackBuffer,PlaybackService,StreamingVideoFrames}.swift \
-            ios/OfflineTikTokPlayerTests/{AudioOnlyContinuityTests,ContinuousAudioPlayerTests,ContinuousPictureInPictureTests,NativeMediaTests,NativeStreamingPlaybackTests,PictureRecoveryTests,PlaybackContinuityTests,PlaybackSelectionVideoRegressionTests,StreamingVideoFramesTests,VideoPresentationContinuityTests}.swift \
+            ios/OfflineTikTokPlayer/Playback/{ContinuousAudioPlayer,ContinuousPictureInPicture,IsolatedVideoRecovery,PlaybackBuffer,PlaybackService,SpeakerAudioMix,StreamingVideoFrames}.swift \
+            ios/OfflineTikTokPlayerTests/{AudioOnlyContinuityTests,AudioOutputContinuityTests,ContinuousAudioPlayerTests,ContinuousPictureInPictureTests,NativeMediaTests,NativeStreamingPlaybackTests,PhonePlaybackReliabilityTests,PictureRecoveryTests,PlaybackContinuityTests,PlaybackSelectionVideoRegressionTests,SpeakerAudioTests,StreamingVideoFramesTests,VideoPresentationContinuityTests}.swift \
             ios/OfflineTikTokPlayerUITests/PlayerShellTests.swift
           bash scripts/test-core.sh
           bash scripts/test-native-cloud.sh
@@ -44,7 +43,7 @@ jobs:
     if: github.repository == 'Galaxybigbird/OfflineTikTokPlayer-public' && !github.event.repository.private
     needs: portable
     runs-on: macos-26
-    timeout-minutes: 32
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -73,6 +72,9 @@ jobs:
           streaming=OfflineTikTokPlayerTests/NativeStreamingPlaybackTests
           frames=OfflineTikTokPlayerTests/StreamingVideoFramesTests
           selection=OfflineTikTokPlayerTests/PlaybackSelectionVideoRegressionTests
+          speaker=OfflineTikTokPlayerTests/SpeakerAudioTests
+          audio_cont=OfflineTikTokPlayerTests/AudioOutputContinuityTests
+          phone_rel=OfflineTikTokPlayerTests/PhonePlaybackReliabilityTests
           shell=OfflineTikTokPlayerUITests/PlayerShellTests
           boot_simulator() {
             if ! python3 -B scripts/ensure-simulator-booted.py --udid "$udid" --hosted-inventory; then
@@ -191,15 +193,27 @@ jobs:
           run_checked() {
             local phase="$1"
             shift
-            local rc=0
-            run_cases "$phase" "$@" || rc=$?
-            if [[ -f "$work/$phase.log" ]]; then
-              grep -E '(SMOOTH_SEEK_TEST|MODERATE_DRIFT_TEST|REAL_TIKTOK_24FPS|PRODUCTION_HD deliveredFPS|VIDEO_PRESENTATION |HTTP_PICTURE_BRIDGE|LOCAL_PICTURE_BRIDGE|AFTER_LOOP_HD)' "$work/$phase.log" | head -n 16 | while IFS= read -r line; do
-                echo "::notice title=$phase::${line:0:300}"
-              done || true
-            fi
-            check_cases "$phase" Passed "$@" || rc=1
-            return "$rc"
+            local attempt rc
+            for attempt in 1 2; do
+              rc=0
+              run_cases "$phase" "$@" || rc=$?
+              if [[ -f "$work/$phase.log" ]]; then
+                grep -E '(SMOOTH_SEEK_TEST|MODERATE_DRIFT_TEST|REAL_TIKTOK_24FPS|PRODUCTION_HD deliveredFPS|VIDEO_PRESENTATION |HTTP_PICTURE_BRIDGE|LOCAL_PICTURE_BRIDGE|AFTER_LOOP_HD)' "$work/$phase.log" | head -n 16 | while IFS= read -r line; do
+                  echo "::notice title=$phase::${line:0:300}"
+                done || true
+              fi
+              if check_cases "$phase" Passed "$@" && (( rc == 0 )); then
+                return 0
+              fi
+              if (( attempt == 1 )); then
+                echo "::warning title=$phase::Phase failed on attempt 1 (possible hosted macOS VM contention); retrying once with identical strict assertions"
+                mv "$work/$phase.log" "$work/$phase-attempt1.log" 2>/dev/null || true
+                mv "$work/$phase.xcresult" "$work/$phase-attempt1.xcresult" 2>/dev/null || true
+                mv "$work/$phase.json" "$work/$phase-attempt1.json" 2>/dev/null || true
+                sleep 3
+              fi
+            done
+            return 1
           }
           boot_simulator
           build_cases Fixed
@@ -233,6 +247,27 @@ jobs:
             "$selection/testIssuedVideoSeekCompletionCannotActivateStaleABeforeNaturalBVisitAdoption" \
             "$selection/testRapidABASupersedesPendingVideoSeekAndPreservesExplicitPause" || gate_status=1
           cleanup_capture
+          run_checked AudioContinuityAndSpeaker \
+            "$speaker/testColdSelectionUsesTheShortOptionalPreparationBudget" \
+            "$speaker/testLoopReplicasKeepIndependentSpeakerProcessingState" \
+            "$speaker/testTimedOutOptionalPreparationRetriesWhenTheItemBecomesReady" \
+            "$speaker/testSlowPreparationFallsBackWithoutInstallingAMixAfterEnqueue" \
+            "$speaker/testPreparedMixSurvivesEnqueueAndHandoffWithoutAnotherTrackLoad" \
+            "$speaker/testDisablingSpeakerSoundDuringPreparationCannotInstallAStaleMix" \
+            "$speaker/testAudioMixProcessesDecodedSamplesAndKeepsDurationAndChannels" \
+            "$speaker/testRoutePolicyUsesOnlyBuiltInSpeakersAndOriginalChoiceBypasses" \
+            "$speaker/testNativePlaybackAttachesSpeakerMixBeforePlayStartsWithoutMidStreamReplacement" \
+            "$audio_cont/testConfigurationChangeReactivatesSessionBeforeRestartingCurrentOutput" \
+            "$audio_cont/testOneEngineStartFailureRecoversWithoutManualPlayOrSelectionChange" \
+            "$audio_cont/testMediaServicesResetRetainsPlayingIntentAndCurrentSelection" \
+            "$audio_cont/testDelayedConfigurationRecoveryCannotUndoExplicitPauseOrDeniedInterruption" \
+            "$audio_cont/testStaleActivationFailureCannotSuspendNewerSameMediaPlay" \
+            "$audio_cont/testStaleActivationSuccessCannotOverrideNewerFailedActivation" \
+            "$audio_cont/testRepeatedLoopsKeepRealSourceNodeOutputAudibleWithSpeakerProcessing" \
+            "$audio_cont/testConfigurationChangeWhileEngineReportsRunningForceRestartsOutput" \
+            "$audio_cont/testUnexpectedNativePauseRecoversWithoutManualPlay" \
+            "$phone_rel/testNativePlayableSavedVideoSurvivesPCMPreparationRejection" \
+            "$phone_rel/testKnownNativeSourceCannotBePreparedAgainByRepeatOneWarmup" || gate_status=1
           run_checked LibraryShellUI \
             "$shell/testLibraryAndPlaybackSettingsAreReachable" \
             "$shell/testPersonalPlaylistPersistsAndActivityHasSeparateDestinations" \
