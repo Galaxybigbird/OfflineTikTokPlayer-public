@@ -1,5 +1,5 @@
 name: Experimental owner phone build
-run-name: Owner-only audio silence recovery and SpeakerAudioMix fix
+run-name: Owner-only lag, loading, ETag sync and audio-silence fixes (Build 40.1)
 on:
   workflow_dispatch:
     inputs:
@@ -48,7 +48,7 @@ jobs:
       - name: Read frozen playback candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 6080c78ec2ff94d45a7706b904c9b71615ac309e
+          ref: e37e8c982a4eca543daa6be0691aec23161f7b48
           fetch-depth: 2
           path: candidate
           persist-credentials: false
@@ -79,7 +79,7 @@ jobs:
       - name: Read frozen playback candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 6080c78ec2ff94d45a7706b904c9b71615ac309e
+          ref: e37e8c982a4eca543daa6be0691aec23161f7b48
           fetch-depth: 2
           path: candidate
           persist-credentials: false
