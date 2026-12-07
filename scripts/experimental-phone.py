@@ -11,10 +11,10 @@ import subprocess
 import sys
 import tempfile
 SOURCE_BASE = "afad5c9e6fbb25d7cbd53d58033da912ea096ddc"
-SOURCE = "e37e8c982a4eca543daa6be0691aec23161f7b48"
-APP_TREE = "6ea041a973d56109efe30ed300c114f963c0432d"
+SOURCE = "280ec8622b083e10a4c3302e7e1810b7ad63dc46"
+APP_TREE = "e42d70d5a6701ad68b47c85b4ff81f70f39b1718"
 BASE_APP_TREE = "a0e4b4878818255cfed9a47eb1069132348d544e"
-CORE_TREE = "27e238287ce328297aec858bc12d1b410a8d50cb"
+CORE_TREE = "220202c555523793589cb9d8c2d639789512c74f"
 SIGNER_SHA = "ead74c3e3ca0938bdff58d4f09448ece01ac790388fda946bdc2e986f33d2e14"
 SOURCE_CHANGES = (
     '.github/workflows/loop-picture-recovery.yml',
@@ -36,10 +36,12 @@ SOURCE_CHANGES = (
     'ios/PlayerCore/Sources/PlayerCore/AssetURLCache.swift',
     'ios/PlayerCore/Sources/PlayerCore/Catalog.swift',
     'ios/PlayerCore/Sources/PlayerCore/PersonalLibrary.swift',
+    'ios/PlayerCore/Sources/PlayerCore/PlaybackWarmupOrder.swift',
     'ios/PlayerCore/Sources/PlayerCore/SpeakerAudioProcessor.swift',
     'ios/PlayerCore/Tests/PlayerCoreTests/AssetURLTests.swift',
     'ios/PlayerCore/Tests/PlayerCoreTests/CatalogTests.swift',
     'ios/PlayerCore/Tests/PlayerCoreTests/PersonalLibraryTests.swift',
+    'ios/PlayerCore/Tests/PlayerCoreTests/PlaybackWarmupOrderTests.swift',
     'ios/PlayerCore/Tests/PlayerCoreTests/SpeakerAudioProcessorTests.swift',
     'pc-helper/offline_tiktok/stream_quality.py',
     'pc-helper/tests/test_stream_quality.py',
@@ -265,7 +267,7 @@ NATIVE_PROOFS = (
     (44717676441, "7d30dccbdaf8d909c1076c26e300f79bff3192ad", ".github/workflows/loop-picture-recovery.yml", "codex/verify-current-player-startup"),
     (45126640664, "ce8553dfceb8416f7b4272dea57b91c2cc1a9f78", ".github/workflows/loop-picture-recovery.yml", "codex/smooth-video-fix"),
     (45216759712, SOURCE_BASE, ".github/workflows/loop-picture-recovery.yml", "codex/library-ui-overhaul"),
-    (47619121720, SOURCE, ".github/workflows/loop-picture-recovery.yml", "fix/audio-silence-recovery"),
+    (47752142911, SOURCE, ".github/workflows/loop-picture-recovery.yml", "fix/audio-silence-recovery"),
 )
 
 
