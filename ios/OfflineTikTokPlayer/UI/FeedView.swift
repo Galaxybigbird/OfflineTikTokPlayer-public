@@ -65,85 +65,77 @@ private struct FeedPage: View {
                     Button { app.tab = .library } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
                         .accessibilityLabel("Open library")
                     Spacer(minLength: 8)
-                    Menu {
-                        let imported = app.personal.orderedPlaylists(app.library.catalog.playlists)
-                        if !imported.isEmpty {
-                            Section("Playlists") {
-                                ForEach(imported) { playlist in
-                                    let selected = app.playback.activeSource == .imported(playlist.id)
-                                    Button {
-                                        app.personal.recordPlayedPlaylist(playlist.id)
-                                        app.playback.start(playlistIDs: [playlist.id],
-                                                           shuffle: app.playback.queue.isShuffled,
-                                                           source: .imported(playlist.id))
-                                    } label: {
-                                        Label(playlist.name, systemImage: selected ? "checkmark" : "music.note.list")
+                    if isActive {
+                        Menu {
+                            let imported = app.personal.orderedPlaylists(app.library.catalog.playlists)
+                            if !imported.isEmpty {
+                                Section("Playlists") {
+                                    ForEach(imported) { playlist in
+                                        let selected = app.playback.activeSource == .imported(playlist.id)
+                                        Button {
+                                            app.personal.recordPlayedPlaylist(playlist.id)
+                                            app.playback.start(playlistIDs: [playlist.id],
+                                                               shuffle: app.playback.queue.isShuffled,
+                                                               source: .imported(playlist.id))
+                                        } label: {
+                                            Label(playlist.name, systemImage: selected ? "checkmark" : "music.note.list")
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if !app.personal.playlists.isEmpty {
-                            Section("My playlists") {
-                                ForEach(app.personal.playlists) { playlist in
-                                    let selected = app.playback.activeSource == .personal(playlist.id)
-                                    Button {
-                                        app.playback.start(playlistIDs: [],
-                                                           shuffle: app.playback.queue.isShuffled,
-                                                           within: playlist.itemIDs,
-                                                           source: .personal(playlist.id))
-                                    } label: {
-                                        Label(playlist.name, systemImage: selected ? "checkmark" : "bookmark")
+                            if !app.personal.playlists.isEmpty {
+                                Section("My playlists") {
+                                    ForEach(app.personal.playlists) { playlist in
+                                        let selected = app.playback.activeSource == .personal(playlist.id)
+                                        Button {
+                                            app.playback.start(playlistIDs: [],
+                                                               shuffle: app.playback.queue.isShuffled,
+                                                               within: playlist.itemIDs,
+                                                               source: .personal(playlist.id))
+                                        } label: {
+                                            Label(playlist.name, systemImage: selected ? "checkmark" : "bookmark")
+                                        }
                                     }
                                 }
                             }
-                        }
-                        Section {
-                            Button {
-                                app.playback.start(playlistIDs: [], shuffle: app.playback.queue.isShuffled, source: .all)
-                            } label: {
-                                Label("All videos", systemImage: app.playback.activeSource == .all ? "checkmark" : "rectangle.stack")
-                            }
-                            if !app.personal.history.isEmpty {
+                            Section {
                                 Button {
-                                    app.playback.start(playlistIDs: [], shuffle: app.playback.queue.isShuffled,
-                                                       within: app.personal.history, source: .history)
+                                    app.playback.start(playlistIDs: [], shuffle: app.playback.queue.isShuffled, source: .all)
                                 } label: {
-                                    Label("History", systemImage: app.playback.activeSource == .history ? "checkmark" : "clock.arrow.circlepath")
+                                    Label("All videos", systemImage: app.playback.activeSource == .all ? "checkmark" : "rectangle.stack")
+                                }
+                                if app.personal.hasHistory {
+                                    Button {
+                                        app.playback.start(playlistIDs: [], shuffle: app.playback.queue.isShuffled,
+                                                           within: app.personal.history, source: .history)
+                                    } label: {
+                                        Label("History", systemImage: app.playback.activeSource == .history ? "checkmark" : "clock.arrow.circlepath")
+                                    }
+                                }
+                                if app.personal.hasLiked {
+                                    Button {
+                                        app.playback.start(playlistIDs: [], shuffle: app.playback.queue.isShuffled,
+                                                           within: app.personal.liked, source: .liked)
+                                    } label: {
+                                        Label("Liked", systemImage: app.playback.activeSource == .liked ? "checkmark" : "heart.fill")
+                                    }
+                                }
+                                if !app.downloads.readyIDs.isEmpty {
+                                    Button {
+                                        app.playback.start(playlistIDs: [], shuffle: app.playback.queue.isShuffled,
+                                                           offlineOnly: true, source: .downloads)
+                                    } label: {
+                                        Label("Downloads", systemImage: app.playback.activeSource == .downloads ? "checkmark" : "arrow.down.circle")
+                                    }
                                 }
                             }
-                            if !app.personal.liked.isEmpty {
-                                Button {
-                                    app.playback.start(playlistIDs: [], shuffle: app.playback.queue.isShuffled,
-                                                       within: app.personal.liked, source: .liked)
-                                } label: {
-                                    Label("Liked", systemImage: app.playback.activeSource == .liked ? "checkmark" : "heart.fill")
-                                }
-                            }
-                            if !app.downloads.readyIDs.isEmpty {
-                                Button {
-                                    app.playback.start(playlistIDs: [], shuffle: app.playback.queue.isShuffled,
-                                                       offlineOnly: true, source: .downloads)
-                                } label: {
-                                    Label("Downloads", systemImage: app.playback.activeSource == .downloads ? "checkmark" : "arrow.down.circle")
-                                }
-                            }
+                        } label: {
+                            sourceBadge
                         }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(activeSourceTitle)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.white.opacity(0.8))
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(.black.opacity(0.42), in: Capsule())
-                        .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1))
+                        .accessibilityLabel("Switch playlist, currently \(activeSourceTitle)")
+                    } else {
+                        sourceBadge
                     }
-                    .disabled(!isActive)
-                    .accessibilityLabel("Switch playlist, currently \(activeSourceTitle)")
                     Spacer(minLength: 8)
                     Button { app.sheet = .settings } label: { Image(systemName: "gearshape").frame(width: 44, height: 44) }
                         .accessibilityLabel("Settings")
@@ -197,6 +189,21 @@ private struct FeedPage: View {
                 if isActive { SeekBar(playback: app.playback, mediaID: item.id).id(item.id).padding(.horizontal, 12).padding(.bottom, 6) }
             }
         }.foregroundStyle(.white)
+    }
+
+    private var sourceBadge: some View {
+        HStack(spacing: 5) {
+            Text(activeSourceTitle)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+            Image(systemName: "chevron.down")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.white.opacity(0.8))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.black.opacity(0.42), in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1))
     }
 
     private var activeSourceTitle: String {

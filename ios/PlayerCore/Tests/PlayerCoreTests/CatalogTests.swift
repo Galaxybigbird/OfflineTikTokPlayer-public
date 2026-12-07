@@ -56,7 +56,36 @@ final class CatalogTests: XCTestCase {
         let decoded = try LibraryCatalog.decode(data)
         XCTAssertEqual(decoded.media.count, 6212)
         XCTAssertEqual(decoded.queue(playlistIDs: ["large"], localIDs: Set(media.map(\.id)), offlineOnly: true).count, 2753)
+        XCTAssertEqual(decoded.search("", within: playlist.itemIDs).count, 2753)
         XCTAssertEqual(decoded.search("music 6211").first?.id, "6211")
+        XCTAssertEqual(decoded.search("MUSIC 0").first?.id, "0")
+    }
+
+    func testPreservingStreamEnhancementsRetainsOnlyMatchingVerifiedVariants() throws {
+        let archiveA = AssetReference(driveID: "d", itemID: "a1", fileName: "a.mp4", byteSize: 100,
+                                      sha256: String(repeating: "a", count: 64), contentType: "video/mp4")
+        let enhancedA = AssetReference(driveID: "d", itemID: "e1", fileName: "e.mp4", byteSize: 120,
+                                       sha256: String(repeating: "b", count: 64), contentType: "video/mp4")
+        let archiveB = AssetReference(driveID: "d", itemID: "b1", fileName: "b.mp4", byteSize: 100,
+                                      sha256: String(repeating: "c", count: 64), contentType: "video/mp4")
+        let archiveBUpdated = AssetReference(driveID: "d", itemID: "b2", fileName: "b2.mp4", byteSize: 110,
+                                             sha256: String(repeating: "d", count: 64), contentType: "video/mp4")
+        let enhancedB = AssetReference(driveID: "d", itemID: "e2", fileName: "e2.mp4", byteSize: 130,
+                                       sha256: String(repeating: "e", count: 64), contentType: "video/mp4")
+        let prior = try LibraryCatalog(libraryID: "lib", media: [
+            MediaRecord(id: "1", title: "One", status: .ready, asset: archiveA,
+                        streamEnhancement: StreamEnhancement(sourceSHA256: archiveA.sha256, asset: enhancedA, audioMastered: true)),
+            MediaRecord(id: "2", title: "Two", status: .ready, asset: archiveB,
+                        streamEnhancement: StreamEnhancement(sourceSHA256: archiveB.sha256, asset: enhancedB, audioMastered: true))
+        ], playlists: [])
+        let refreshedWithoutQuality = try LibraryCatalog(libraryID: "lib", media: [
+            MediaRecord(id: "1", title: "One", status: .ready, asset: archiveA),
+            MediaRecord(id: "2", title: "Two", status: .ready, asset: archiveBUpdated)
+        ], playlists: [])
+        let merged = refreshedWithoutQuality.preservingStreamEnhancements(from: prior)
+        XCTAssertEqual(merged.mediaByID["1"]?.preferredStream, enhancedA)
+        XCTAssertEqual(merged.mediaByID["2"]?.preferredStream, archiveBUpdated,
+                       "An enhancement bound to an older source hash must not survive an asset change")
     }
 
     static let fixture = #"""

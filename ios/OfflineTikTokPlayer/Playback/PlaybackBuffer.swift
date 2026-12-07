@@ -89,6 +89,29 @@ final class PlaybackBuffer {
         return next.mediaID == mediaID && next.item.status != .failed && player.items().dropFirst().first === next.item
     }
 
+    func hasPreparedWithVideoResource(_ mediaID: String, allowLocal: Bool) -> Bool {
+        guard let next else { return false }
+        return next.mediaID == mediaID && next.item.status != .failed
+            && next.videoResource != nil && (allowLocal || !next.isLocal)
+            && player.items().dropFirst().first === next.item
+    }
+
+    func hasLocalPrepared(_ mediaID: String) -> Bool {
+        guard let next else { return false }
+        return next.isLocal && next.mediaID == mediaID && next.item.status != .failed
+            && player.items().dropFirst().first === next.item
+    }
+
+    func hasLocalPrevious(_ mediaID: String) -> Bool {
+        guard let previous else { return false }
+        return previous.isLocal && previous.mediaID == mediaID && previous.item.status != .failed
+    }
+
+    func discardRemoteNeighbors() {
+        if next?.isLocal == false { discardNext() }
+        if previous?.isLocal == false { discardPrevious() }
+    }
+
     #if DEBUG
     init(debugSuppressesPlayerRendering: Bool) {
         self.debugSuppressesPlayerRendering = debugSuppressesPlayerRendering
@@ -332,7 +355,8 @@ final class PlaybackBuffer {
                        ifEligible: () -> Bool = { true }) -> Bool {
         let candidates = videoResources + [prepared.videoResource].compactMap { $0 }
         defer { retireReleased(candidates) }
-        guard ifEligible(), previous?.mediaID != prepared.mediaID else { return false }
+        guard ifEligible(),
+              previous?.mediaID != prepared.mediaID || (previous?.isLocal == false && prepared.isLocal) else { return false }
         previous?.item.cancelPendingSeeks()
         previous = nil
         retireReleased(candidates.filter { $0 !== prepared.videoResource })
@@ -363,7 +387,7 @@ final class PlaybackBuffer {
         guard !requireLocal || prepared.isLocal else { return false }
         if let next, next.mediaID == prepared.mediaID, next.item.status != .failed,
            player.items().dropFirst().first === next.item,
-           !(requireLocal && !next.isLocal && prepared.isLocal) { return false }
+           !(!next.isLocal && prepared.isLocal) { return false }
         discardNext()
         guard ifEligible(), player.canInsert(prepared.item, after: current) else { return false }
         var committed = prepared

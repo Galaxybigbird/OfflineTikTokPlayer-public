@@ -14,10 +14,17 @@ enum PlaybackCacheLoader {
             let available = try directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
                 .volumeAvailableCapacityForImportantUsage ?? 0
             guard available > asset.byteSize + 100_000_000 else { throw AppError.message("Not enough temporary playback storage.") }
-            let url = try await cloud.downloadURL(asset)
+            var url = try await cloud.downloadURL(asset)
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
             request.networkServiceType = .background
-            let (temporary, response) = try await session.download(for: request)
+            var (temporary, response) = try await session.download(for: request)
+            if let status = (response as? HTTPURLResponse)?.statusCode, status == 401 || status == 403 {
+                try? FileManager.default.removeItem(at: temporary)
+                url = try await cloud.downloadURL(asset, forceRefresh: true)
+                var retry = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+                retry.networkServiceType = .background
+                (temporary, response) = try await session.download(for: retry)
+            }
             do {
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw AppError.message("Could not prepare the next video.") }
                 let digest = try await Task.detached(priority: .utility) { try AppFiles.hash(temporary) }.value

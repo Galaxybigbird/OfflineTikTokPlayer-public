@@ -88,7 +88,10 @@ public final class SpeakerAudioProcessor {
         wet = min(1, wet + rampStep)
         var peak = 0.0
         for channel in frame.indices {
-            let dry = frame[channel].isFinite ? Double(frame[channel]) * (normalizationGain ?? 1) : 0
+            // Bound aberrant decoded floats so a single corrupt packet cannot
+            // blow up the envelope/limiter state and mute output for seconds.
+            let raw = frame[channel].isFinite ? Double(frame[channel]) : 0
+            let dry = max(-16.0, min(16.0, raw * (normalizationGain ?? 1)))
             let shaped = presence[channel].sample(bass[channel].sample(dry))
             let value = dry + wet * (shaped - dry)
             signal[channel] = value

@@ -161,6 +161,34 @@ final class SpeakerAudioTests: XCTestCase {
         XCTAssertNil(SpeakerAudioMix.make(tracks: []))
     }
 
+    func testNativePlaybackAttachesSpeakerMixBeforePlayStartsWithoutMidStreamReplacement() async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        var loadsByItem: [ObjectIdentifier: Int] = [:]
+        let speaker = SpeakerAudioController { item in
+            loadsByItem[ObjectIdentifier(item), default: 0] += 1
+            return try? await item.asset.loadTracks(withMediaType: .audio)
+        }
+        let service = fixture.own(PlaybackService(library: fixture.library, downloads: fixture.downloads,
+            cloud: fixture.cloud, bookmarkURL: fixture.bookmark, activateSession: {},
+            speakerAudio: speaker, audioRoutes: { [.builtInSpeaker] },
+            preparePCM: { _, _, _, _ in throw ContinuousPCMDecoder.Failure.unsupportedPCM }))
+        service.speakerSound = true
+        service.isInteractingWithFeed = true
+        service.start(playlistIDs: [fixture.playlist], at: fixture.aID)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+        while !(service.player.currentItem?.status == .readyToPlay && service.player.rate > 0), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let item = try XCTUnwrap(service.player.currentItem)
+        XCTAssertGreaterThan(service.player.rate, 0)
+        let initialMix = try XCTUnwrap(item.audioMix, "audioMix must already be attached before AVPlayer starts playing")
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertTrue(item.audioMix === initialMix, "audioMix must never be rebuilt mid-playback")
+        XCTAssertEqual(loadsByItem[ObjectIdentifier(item)], 1, "Tracks should load once before enqueue, not again after readyToPlay")
+        service.pause()
+    }
+
     private func decode(asset: AVAsset, tracks: [AVAssetTrack], mix: AVAudioMix?) throws -> [Float] {
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [

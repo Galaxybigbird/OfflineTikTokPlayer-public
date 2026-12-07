@@ -533,14 +533,16 @@ final class ContinuousPictureInPicture: NSObject {
         guard item.videoComposition == nil, let asset = item.asset as? AVURLAsset,
               asset.url.isFileURL || asset.url.scheme == "https" else { return nil }
         let tracks = try await asset.loadTracks(withMediaType: .video)
-        guard tracks.count == 1, let track = tracks.first, try await track.load(.isEnabled) else {
+        guard tracks.count == 1, let track = tracks.first else {
             return nil
         }
-        let natural = try await track.load(.naturalSize), transform = try await track.load(.preferredTransform)
-        let descriptions = try await track.load(.formatDescriptions)
-        let duration = try await asset.load(.duration), range = try await track.load(.timeRange)
-        let segments = try await track.load(.segments)
-        let minimumFrameDuration = try await track.load(.minFrameDuration)
+        async let durationLoad = asset.load(.duration)
+        async let geometryLoad = track.load(.isEnabled, .naturalSize, .preferredTransform, .formatDescriptions)
+        async let timingLoad = track.load(.timeRange, .segments, .minFrameDuration, .nominalFrameRate)
+        let (isEnabled, natural, transform, descriptions) = try await geometryLoad
+        guard isEnabled else { return nil }
+        let (range, segments, minimumFrameDuration, fps) = try await timingLoad
+        let duration = try await durationLoad
         try Task.checkCancellation()
         guard duration.isNumeric, CMTimeCompare(duration, .zero) > 0, range.start.isNumeric,
               range.duration.isNumeric, CMTimeCompare(range.start, .zero) == 0,
@@ -567,8 +569,6 @@ final class ContinuousPictureInPicture: NSObject {
                 preferredTransform: transform, formatDescriptions: descriptions) else {
             return nil
         }
-        let fps = try await track.load(.nominalFrameRate)
-        try Task.checkCancellation()
         return VideoResourcePreparation(item: item, asset: asset, nativeGeometry: geometry, frameRate: fps)
     }
     #if DEBUG

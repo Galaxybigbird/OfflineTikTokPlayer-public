@@ -355,7 +355,7 @@ final class ContinuousAudioPlayer {
         renderer.setSuccessor(token: next, for: source.token)
         successors[source.token] = next
     }
-    func setPlaying(_ playing: Bool) throws {
+    func setPlaying(_ playing: Bool, forceRestart: Bool = false) throws {
         // An engine that iOS stopped during interruption/configuration must be
         // started again only after the service has reactivated its session.
         let owner = graph
@@ -369,8 +369,16 @@ final class ContinuousAudioPlayer {
                 debugPlaybackBoundary?(.playingRunning)
                 #endif
                 guard ownsPlaybackControl(control, graph: owner) else { return }
-                guard owner.beginPlayingInterval(restarting: !running) else { throw PlaybackControlError.renderClockExhausted }
-                if !running {
+                let mustStart = !running || forceRestart
+                guard owner.beginPlayingInterval(restarting: mustStart) else { throw PlaybackControlError.renderClockExhausted }
+                if mustStart {
+                    if running {
+                        // A wedged HAL or stale route can leave isRunning == true
+                        // while render callbacks stop firing. Tear down and restart
+                        // AUHAL without losing the prepared PCM sources or cursor.
+                        owner.engine.stop()
+                        guard ownsPlaybackControl(control, graph: owner) else { return }
+                    }
                     owner.engine.prepare()
                     #if DEBUG
                     debugPlaybackBoundary?(.playingPrepared)

@@ -11,4 +11,10 @@ final class PlaybackWarmupOrderTests: XCTestCase {
         XCTAssertEqual(PlaybackWarmupOrder.ids(current: "a", previous: nil, upcoming: []), ["a"])
         XCTAssertEqual(PlaybackWarmupOrder.ids(current: nil, previous: nil, upcoming: []), [])
     }
+    func testRepeatOneWarmsCurrentVideoBeforeUpcomingNeighbors() {
+        XCTAssertEqual(PlaybackWarmupOrder.ids(current: "current", previous: "previous", upcoming: ["next", "later"], repeatingCurrent: true),
+                       ["current", "next", "previous", "later"])
+        XCTAssertEqual(PlaybackWarmupOrder.ids(current: "a", previous: "a", upcoming: ["b", "a"], repeatingCurrent: true),
+                       ["a", "b"])
+    }
 }

@@ -126,10 +126,22 @@ final class SpeakerAudioController {
         self.loadTracks = loadTracks
     }
 
+    func needsPreparation(for item: AVPlayerItem) -> Bool {
+        let id = ObjectIdentifier(item)
+        let useTap = enabled && !(loudness[id]?.item === item && loudness[id]?.mastered == true)
+        return useTap && item.audioMix == nil
+    }
+
     /// Configure before the item enters AVQueuePlayer, so play doesn't rebuild its audio path.
     func prepare(_ item: AVPlayerItem, within budget: Duration? = nil) async {
-        let id = ObjectIdentifier(item), token = UUID()
+        let id = ObjectIdentifier(item)
+        let gain = loudness[id]?.item === item ? loudness[id]?.gainDB : nil
         let useTap = enabled && !(loudness[id]?.item === item && loudness[id]?.mastered == true)
+        if let existing = entries[id], existing.item === item, existing.enabled == useTap,
+           existing.gainDB == gain, (!useTap || item.audioMix != nil) {
+            return
+        }
+        let token = UUID()
         entries[id]?.task?.cancel()
         entries[id] = Entry(item: item, enabled: useTap, token: token, task: nil, awaitingEnqueue: true)
         let loader = loadTracks
@@ -139,11 +151,12 @@ final class SpeakerAudioController {
             return
         }
         // A route or Original-sound change can happen while metadata is loading.
-        let gain = loudness[id]?.item === item ? loudness[id]?.gainDB : nil
+        let latestGain = loudness[id]?.item === item ? loudness[id]?.gainDB : nil
         let stillUsesTap = enabled && !(loudness[id]?.item === item && loudness[id]?.mastered == true)
-        item.audioMix = stillUsesTap ? tracks.flatMap { SpeakerAudioMix.make(tracks: $0, normalizationGainDB: gain) } : nil
+        let mix = stillUsesTap ? tracks.flatMap { SpeakerAudioMix.make(tracks: $0, normalizationGainDB: latestGain) } : nil
+        if mix != nil || item.audioMix != nil { item.audioMix = mix }
         entries[id] = Entry(item: item, enabled: stillUsesTap, token: token, task: nil, awaitingEnqueue: true,
-                            retryWhenReady: stillUsesTap && tracks == nil, gainDB: gain)
+                            retryWhenReady: stillUsesTap && tracks == nil, gainDB: latestGain)
     }
 
     func update(items: [AVPlayerItem], enabled: Bool) {
@@ -159,11 +172,11 @@ final class SpeakerAudioController {
             let useTap = enabled && !(loudness[id]?.item === item && loudness[id]?.mastered == true)
             entries[id]?.awaitingEnqueue = false
             if let entry = entries[id], entry.item === item, entry.enabled == useTap, entry.gainDB == gain,
-               !(entry.retryWhenReady && item.status == .readyToPlay) { continue }
+               !(entry.retryWhenReady && item.status == .readyToPlay && item.audioMix == nil) { continue }
             entries[id]?.task?.cancel()
             let token = UUID()
             if !useTap {
-                item.audioMix = nil
+                if item.audioMix != nil { item.audioMix = nil }
                 entries[id] = Entry(item: item, enabled: false, token: token, task: nil, gainDB: gain)
                 continue
             }
@@ -173,7 +186,8 @@ final class SpeakerAudioController {
                 let tracks = await PlaybackPreparation.value(within: budget) { await loader(item) }
                 guard let self, !Task.isCancelled,
                       self.entries[id]?.token == token else { return }
-                item.audioMix = tracks.flatMap { SpeakerAudioMix.make(tracks: $0, normalizationGainDB: gain) }
+                let mix = tracks.flatMap { SpeakerAudioMix.make(tracks: $0, normalizationGainDB: gain) }
+                if mix != nil || item.audioMix != nil { item.audioMix = mix }
             }
             entries[id] = Entry(item: item, enabled: true, token: token, task: task,
                                 retryWhenReady: item.status != .readyToPlay, gainDB: gain)

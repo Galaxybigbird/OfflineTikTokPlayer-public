@@ -29,7 +29,7 @@ final class IsolatedVideoRecovery {
         self.item = item; self.resource = resource
         player = AVPlayer(playerItem: item)
         player.isMuted = true; player.volume = 0
-        player.automaticallyWaitsToMinimizeStalling = false
+        player.automaticallyWaitsToMinimizeStalling = (item.asset as? AVURLAsset)?.url.isFileURL != true
         player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
     }
 

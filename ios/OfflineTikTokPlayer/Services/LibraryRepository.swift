@@ -11,9 +11,12 @@ final class LibraryRepository {
     private(set) var isRefreshing = false
     private(set) var refreshStatus: String?
     var message: String?
-    private let fetchCatalog: @MainActor () async throws -> LibraryCatalog
+    private let fetchUpdate: @MainActor (LibraryCatalog?, OneDriveClient.CatalogSyncStamp?) async throws -> OneDriveClient.CatalogSyncResult
     private let requestImport: @MainActor (String) async throws -> String
     private let url: URL
+    private let syncStampURL: URL
+    @ObservationIgnored private var syncStamp: OneDriveClient.CatalogSyncStamp?
+    @ObservationIgnored private var lastSuccessfulRefreshAt: Date?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var reportRefreshErrors = false
     @ObservationIgnored private var requestTikTokCheck = false
@@ -22,16 +25,35 @@ final class LibraryRepository {
          fetchCatalog: (@MainActor () async throws -> LibraryCatalog)? = nil,
          requestImport: (@MainActor (String) async throws -> String)? = nil) {
         self.url = catalogURL
-        self.fetchCatalog = fetchCatalog ?? { try await cloud.catalog() }
+        self.syncStampURL = catalogURL.deletingLastPathComponent()
+            .appendingPathComponent(catalogURL.deletingPathExtension().lastPathComponent + ".sync.json")
+        if let fetchCatalog {
+            self.fetchUpdate = { _, _ in .updated(try await fetchCatalog(), stamp: nil) }
+        } else {
+            self.fetchUpdate = { existing, stamp in try await cloud.catalogUpdate(existing: existing, stamp: stamp) }
+        }
         self.requestImport = requestImport ?? { try await cloud.requestTikTokRefresh(libraryID: $0) }
-        if let data = try? Data(contentsOf: url), let saved = try? LibraryCatalog.decode(data) { catalog = saved }
-        else { catalog = try! LibraryCatalog(libraryID: "local:" + UUID().uuidString, media: [], playlists: []) }
+        if let data = try? Data(contentsOf: url), let saved = try? LibraryCatalog.decode(data) {
+            catalog = saved
+            if let stampData = try? Data(contentsOf: syncStampURL),
+               let savedStamp = try? JSONDecoder().decode(OneDriveClient.CatalogSyncStamp.self, from: stampData),
+               savedStamp.libraryID == saved.libraryID {
+                syncStamp = savedStamp
+            }
+        } else {
+            catalog = try! LibraryCatalog(libraryID: "local:" + UUID().uuidString, media: [], playlists: [])
+        }
     }
 
     func refresh(silently: Bool = false, checkTikTok: Bool = false) async {
         if !silently { reportRefreshErrors = true }
         if checkTikTok { requestTikTokCheck = true }
         if let refreshTask { await refreshTask.value; return }
+        // Avoid spamming OneDrive on rapid app switches when the catalog was just verified.
+        if silently, !checkTikTok, syncStamp != nil,
+           let last = lastSuccessfulRefreshAt, Date().timeIntervalSince(last) < 30 {
+            return
+        }
         isRefreshing = true
         refreshStatus = "Refreshing your library…"
         reportRefreshErrors = !silently
@@ -40,18 +62,21 @@ final class LibraryRepository {
         let task = Task { [self] in
             defer { isRefreshing = false; refreshStatus = nil; refreshTask = nil; reportRefreshErrors = false; requestTikTokCheck = false }
             do {
-                try install(await fetchCatalog()); message = nil
+                try await applySyncUpdate(await fetchUpdate(catalog, syncStamp))
+                lastSuccessfulRefreshAt = Date()
+                message = nil
                 if requestTikTokCheck {
                     refreshStatus = "Checking TikTok and importing new videos with your PC…"
                     let notice: String
                     do { notice = try await requestImport(catalog.libraryID) }
                     catch {
                         // A partly successful import may still have published useful media.
-                        if let latest = try? await fetchCatalog() { try? install(latest) }
+                        if let latest = try? await fetchUpdate(catalog, syncStamp) { try? await applySyncUpdate(latest) }
                         throw error
                     }
                     refreshStatus = "Loading your updated playlists…"
-                    try install(await fetchCatalog())
+                    try await applySyncUpdate(await fetchUpdate(catalog, syncStamp))
+                    lastSuccessfulRefreshAt = Date()
                     message = notice
                 }
             }
@@ -62,7 +87,16 @@ final class LibraryRepository {
         await task.value
     }
 
-    func install(_ replacement: LibraryCatalog) throws {
+    private func applySyncUpdate(_ update: OneDriveClient.CatalogSyncResult) async throws {
+        switch update {
+        case .unchanged:
+            return
+        case .updated(let replacement, let stamp):
+            try await installAsync(replacement, stamp: stamp)
+        }
+    }
+
+    private func mergedCatalog(for replacement: LibraryCatalog) throws -> LibraryCatalog? {
         guard catalog.libraryID == replacement.libraryID || catalog.libraryID.hasPrefix("local:") || catalog.media.isEmpty else {
             throw AppError.message("This catalog belongs to a different library. Use the original Microsoft account.")
         }
@@ -74,13 +108,51 @@ final class LibraryRepository {
         let media = local.isEmpty ? replacement.media : replacement.media + local
         let playlists = localLists.isEmpty ? replacement.playlists : replacement.playlists + localLists
         // Automatic refresh often returns the same catalog. Avoid both the
-        // synchronous cache write and a feed update unless the content changed.
+        // cache write and a feed update unless the content changed.
         guard catalog.libraryID != replacement.libraryID || catalog.updatedAt != replacement.updatedAt
-            || catalog.media != media || catalog.playlists != playlists else { return }
-        let result = local.isEmpty && localLists.isEmpty ? replacement
+            || catalog.media != media || catalog.playlists != playlists else { return nil }
+        return local.isEmpty && localLists.isEmpty ? replacement
             : try LibraryCatalog(libraryID: replacement.libraryID, media: media, playlists: playlists,
                 updatedAt: replacement.updatedAt, schemaVersion: replacement.schemaVersion)
+    }
+
+    private func installAsync(_ replacement: LibraryCatalog, stamp: OneDriveClient.CatalogSyncStamp?) async throws {
+        guard let result = try mergedCatalog(for: replacement) else {
+            if let stamp, stamp != syncStamp {
+                syncStamp = stamp
+                let stampTarget = syncStampURL
+                await Task.detached(priority: .utility) { try? AppFiles.save(stamp, to: stampTarget) }.value
+            }
+            return
+        }
+        let target = url
+        let stampTarget = syncStampURL
+        let beforeUpdatedAt = catalog.updatedAt
+        let beforeCount = catalog.media.count
+        try await Task.detached(priority: .utility) {
+            try AppFiles.save(result, to: target)
+            if let stamp { try? AppFiles.save(stamp, to: stampTarget) }
+        }.value
+        // If a local phone video was imported while the background save ran,
+        // re-merge synchronously so the local item is never lost.
+        if catalog.updatedAt != beforeUpdatedAt || catalog.media.count != beforeCount {
+            if let remerged = try mergedCatalog(for: replacement) {
+                try await Task.detached(priority: .utility) {
+                    try AppFiles.save(remerged, to: target)
+                }.value
+                catalog = remerged
+            }
+        } else {
+            catalog = result
+        }
+        syncStamp = stamp
+    }
+
+    func install(_ replacement: LibraryCatalog) throws {
+        guard let result = try mergedCatalog(for: replacement) else { return }
         try AppFiles.save(result, to: url); catalog = result
+        syncStamp = nil
+        try? FileManager.default.removeItem(at: syncStampURL)
     }
 
     #if canImport(AVFoundation)

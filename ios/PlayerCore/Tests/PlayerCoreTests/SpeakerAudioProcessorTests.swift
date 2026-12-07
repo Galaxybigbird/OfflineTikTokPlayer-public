@@ -108,6 +108,21 @@ final class SpeakerAudioProcessorTests: XCTestCase {
         XCTAssertEqual(frame[0], 0)
     }
 
+    func testExtremeFiniteSampleSpikeDoesNotMuteFollowingMusic() {
+        let processor = SpeakerAudioProcessor(sampleRate: 48000, channels: 1, enabled: true)
+        var frame: [Float] = [1e20]
+        frame.withUnsafeMutableBufferPointer { processor.process($0) }
+        XCTAssertTrue(frame[0].isFinite && abs(frame[0]) <= 0.90)
+        var power = 0.0
+        for index in 0..<4800 {
+            frame[0] = Float(0.1 * sin(2 * .pi * 1000 * Double(index) / 48000))
+            frame.withUnsafeMutableBufferPointer { processor.process($0) }
+            if index >= 2400 { power += Double(frame[0] * frame[0]) }
+        }
+        let rms = sqrt(power / 2400)
+        XCTAssertGreaterThan(rms, 0.05, "An aberrant finite sample spike must not duck subsequent music to silence")
+    }
+
     private func response(frequency: Double, amplitude: Double, rate: Double) -> Double {
         let processor = SpeakerAudioProcessor(sampleRate: rate, channels: 1, enabled: true)
         var power = 0.0

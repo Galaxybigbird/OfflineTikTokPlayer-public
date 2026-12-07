@@ -249,6 +249,152 @@ final class OneDriveClientTests: XCTestCase {
         XCTAssertEqual(second.playlists, base.playlists)
     }
 
+    func testCatalogUpdateSkipsUnchangedDownloadsAndPreservesQualityOnTransientFailure() async throws {
+        let archive = AssetReference(driveID: "drive", itemID: "archive", fileName: "base.mp4", byteSize: 21,
+                                     sha256: String(repeating: "a", count: 64), contentType: "video/mp4")
+        let variant = AssetReference(driveID: "drive", itemID: "enhanced", fileName: "enhanced.mp4", byteSize: 30,
+                                     sha256: String(repeating: "b", count: 64), contentType: "video/mp4")
+        let base = try LibraryCatalog(libraryID: "cloud-library",
+            media: [.init(id: "clip", title: "Example", status: .ready, asset: archive)],
+            playlists: [.init(id: "one", name: "One", itemIDs: ["clip"])])
+        let catalogBytes = try JSONEncoder().encode(base)
+        let assets = try JSONEncoder().encode(["clip": StreamEnhancement(sourceSHA256: archive.sha256, asset: variant, audioMastered: true)])
+        let qualityBytes = Data((#"{"version":1,"libraryId":"cloud-library","items":"# + String(decoding: assets, as: UTF8.self) + "}").utf8)
+
+        let state = RequestState()
+        state.set(["catTag": "cat-1", "qTag": "q-1", "qFail": false, "catHits": 0, "qHits": 0])
+        let drive = client { request in
+            var s = state.get()
+            if request.url?.host == "graph.microsoft.com" {
+                let listed = try JSONSerialization.data(withJSONObject: ["value": [
+                    ["id": "catalog", "name": "catalog.json", "eTag": s["catTag"]!,
+                     "@microsoft.graph.downloadUrl": "https://content.example.test/catalog"],
+                    ["id": "quality", "name": "stream-quality-v1.json", "size": qualityBytes.count, "eTag": s["qTag"]!,
+                     "@microsoft.graph.downloadUrl": "https://content.example.test/quality"]
+                ]])
+                return (200, listed)
+            }
+            if request.url?.path == "/catalog" {
+                s["catHits"] = (s["catHits"] as? Int ?? 0) + 1
+                state.set(s)
+                return (200, catalogBytes)
+            }
+            s["qHits"] = (s["qHits"] as? Int ?? 0) + 1
+            state.set(s)
+            if s["qFail"] as? Bool == true { return (503, Data()) }
+            return (200, qualityBytes)
+        }
+
+        // Initial load downloads catalog and quality index once.
+        let initial = try await drive.catalogUpdate(existing: nil, stamp: nil)
+        guard case .updated(let loaded, let stamp) = initial else {
+            XCTFail("Expected initial catalog update"); return
+        }
+        XCTAssertEqual(loaded.media[0].preferredStream, variant)
+        XCTAssertEqual(stamp?.catalogETag, "cat-1")
+        XCTAssertEqual(stamp?.qualityETag, "q-1")
+        XCTAssertEqual(state.get()["catHits"] as? Int, 1)
+        XCTAssertEqual(state.get()["qHits"] as? Int, 1)
+
+        // Unchanged ETags skip downloading both catalog.json and stream-quality-v1.json.
+        let unchanged = try await drive.catalogUpdate(existing: loaded, stamp: stamp)
+        guard case .unchanged = unchanged else {
+            XCTFail("Matching ETags must avoid re-downloading catalog and quality JSON"); return
+        }
+        XCTAssertEqual(state.get()["catHits"] as? Int, 1)
+        XCTAssertEqual(state.get()["qHits"] as? Int, 1)
+
+        // When a new catalog arrives and quality fetch transiently fails, preserve verified enhancements.
+        var nextState = state.get()
+        nextState["catTag"] = "cat-2"
+        nextState["qTag"] = "q-2"
+        nextState["qFail"] = true
+        state.set(nextState)
+        let degraded = try await drive.catalogUpdate(existing: loaded, stamp: stamp)
+        guard case .updated(let preserved, let degradedStamp) = degraded else {
+            XCTFail("Expected catalog update for new catalog ETag"); return
+        }
+        XCTAssertEqual(preserved.media[0].preferredStream, variant,
+                       "Transient quality fetch failure must preserve matching verified stream enhancements")
+        XCTAssertEqual(degradedStamp?.catalogETag, "cat-2")
+        XCTAssertNil(degradedStamp?.qualityETag, "Unfetched quality ETag must stay nil so the next refresh retries")
+
+        // Cold-launch client with no in-memory quality cache must also preserve
+        // verified enhancements from the persisted catalog when quality fetch fails.
+        let coldDrive = client { request in
+            var s = state.get()
+            if request.url?.host == "graph.microsoft.com" {
+                let listed = try JSONSerialization.data(withJSONObject: ["value": [
+                    ["id": "catalog", "name": "catalog.json", "eTag": "cat-2",
+                     "@microsoft.graph.downloadUrl": "https://content.example.test/catalog"],
+                    ["id": "quality", "name": "stream-quality-v1.json", "size": qualityBytes.count, "eTag": "q-2",
+                     "@microsoft.graph.downloadUrl": "https://content.example.test/quality"]
+                ]])
+                return (200, listed)
+            }
+            if request.url?.path == "/catalog" {
+                s["catHits"] = (s["catHits"] as? Int ?? 0) + 1
+                state.set(s)
+                return (200, catalogBytes)
+            }
+            s["qHits"] = (s["qHits"] as? Int ?? 0) + 1
+            state.set(s)
+            return (503, Data())
+        }
+        let coldDegraded = try await coldDrive.catalogUpdate(existing: loaded, stamp: stamp)
+        guard case .updated(let coldPreserved, let coldStamp) = coldDegraded else {
+            XCTFail("Expected catalog update on cold launch"); return
+        }
+        XCTAssertEqual(coldPreserved.media[0].preferredStream, variant,
+                       "Cold-launch transient quality failure must preserve persisted stream enhancements")
+        XCTAssertEqual(coldStamp?.catalogETag, "cat-2")
+        XCTAssertNil(coldStamp?.qualityETag)
+
+        // When catalog ETag matches on a cold launch with local phone items and the quality index
+        // changes (removing an enhancement), skip catalog.json, strip local items, and apply the new index cleanly.
+        let localItem = MediaRecord(id: "local:phone-1", title: "Local Phone Clip", status: .ready, asset: archive)
+        let withLocal = try LibraryCatalog(libraryID: "cloud-library",
+            media: loaded.media + [localItem],
+            playlists: loaded.playlists + [.init(id: "local:imports", name: "Imports", itemIDs: ["local:phone-1"])])
+        let emptyQualityBytes = Data(#"{"version":1,"libraryId":"cloud-library","items":{}}"#.utf8)
+        let qualityOnlyState = RequestState()
+        qualityOnlyState.set(["catHits": 0, "qHits": 0])
+        let qualityOnlyDrive = client { request in
+            var s = qualityOnlyState.get()
+            if request.url?.host == "graph.microsoft.com" {
+                let listed = try JSONSerialization.data(withJSONObject: ["value": [
+                    ["id": "catalog", "name": "catalog.json", "eTag": "cat-1",
+                     "@microsoft.graph.downloadUrl": "https://content.example.test/catalog"],
+                    ["id": "quality", "name": "stream-quality-v1.json", "size": emptyQualityBytes.count, "eTag": "q-empty",
+                     "@microsoft.graph.downloadUrl": "https://content.example.test/quality"]
+                ]])
+                return (200, listed)
+            }
+            if request.url?.path == "/catalog" {
+                s["catHits"] = (s["catHits"] as? Int ?? 0) + 1
+                qualityOnlyState.set(s)
+                return (200, catalogBytes)
+            }
+            s["qHits"] = (s["qHits"] as? Int ?? 0) + 1
+            qualityOnlyState.set(s)
+            return (200, emptyQualityBytes)
+        }
+        let qualityOnly = try await qualityOnlyDrive.catalogUpdate(existing: withLocal, stamp: stamp)
+        guard case .updated(let cloudOnly, let updatedStamp) = qualityOnly else {
+            XCTFail("Expected quality-only catalog update"); return
+        }
+        XCTAssertEqual(qualityOnlyState.get()["catHits"] as? Int, 0,
+                       "Matching catalog ETag must avoid re-downloading catalog.json")
+        XCTAssertEqual(qualityOnlyState.get()["qHits"] as? Int, 1)
+        XCTAssertEqual(cloudOnly.media.map(\.id), ["clip"],
+                       "Cloud catalog update must strip local-only items before repository merge")
+        XCTAssertEqual(cloudOnly.playlists.map(\.id), ["one"])
+        XCTAssertEqual(cloudOnly.media[0].preferredStream, archive,
+                       "Removed enhancement in updated quality index must revert to original archive asset")
+        XCTAssertEqual(updatedStamp?.catalogETag, "cat-1")
+        XCTAssertEqual(updatedStamp?.qualityETag, "q-empty")
+    }
+
     func testOptionalQuotaDenialDoesNotPreventCatalogRefresh() async throws {
         let drive = client { request in
             if request.url!.path == "/v1.0/me/drive" { return (403, Data(#"{"error":{"code":"accessDenied"}}"#.utf8)) }

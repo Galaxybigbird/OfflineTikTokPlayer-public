@@ -457,7 +457,7 @@ struct LibraryView: View {
     }
 
     private var searchResultsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        LazyVStack(alignment: .leading, spacing: 10) {
             Text("\(matches.count.formatted()) results")
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(.secondary)
@@ -555,6 +555,9 @@ private struct PlaylistView: View {
     @Environment(AppModel.self) private var app
     @State private var query = ""
     @State private var matches: [MediaRecord] = []
+    @State private var availableCount = 0
+    @State private var offlineEstimate = ""
+    @State private var hasComputedAvailability = false
 
     private var playlist: PlaylistRecord? {
         switch destination {
@@ -573,8 +576,7 @@ private struct PlaylistView: View {
     private func detail(_ playlist: PlaylistRecord) -> some View {
         let catalogIDs = destination.importedID.map { [$0] } ?? []
         let personalIDs = destination.importedID == nil ? playlist.itemIDs : nil
-        let available = app.library.catalog.queue(playlistIDs: catalogIDs, localIDs: app.downloads.readyIDs,
-            offlineOnly: !app.network.isConnected, within: personalIDs).count
+        let displayedAvailable = hasComputedAvailability ? availableCount : playlist.itemIDs.count
         return List {
             Section {
                 HStack(spacing: 10) {
@@ -596,7 +598,7 @@ private struct PlaylistView: View {
                             .background(Color(white: 0.16), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                }.disabled(available == 0).listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
+                }.disabled(displayedAvailable == 0).listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
                 if let importedID = destination.importedID {
                     let isPinned = app.personal.isPinned(importedID)
                     Button {
@@ -609,10 +611,11 @@ private struct PlaylistView: View {
                         app.downloads.enqueue(playlist.itemIDs.compactMap { app.library.catalog.mediaByID[$0] })
                         if let message = app.downloads.message { app.alert = message }
                     } label: {
-                        Label("Save playlist offline · \(estimate(playlist))", systemImage: "arrow.down.circle")
+                        Label(offlineEstimate.isEmpty ? "Save playlist offline" : "Save playlist offline · \(offlineEstimate)",
+                              systemImage: "arrow.down.circle")
                     }
                 }
-                Text("\(playlist.itemIDs.count.formatted()) entries · \(available.formatted()) available")
+                Text("\(playlist.itemIDs.count.formatted()) entries · \(displayedAvailable.formatted()) available")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if matches.isEmpty {
@@ -624,10 +627,21 @@ private struct PlaylistView: View {
         }
         .navigationTitle(playlist.name).navigationBarTitleDisplayMode(.inline)
         .searchable(text: $query, prompt: "Search this playlist")
-        .onAppear { updateMatches(playlist) }
+        .onAppear {
+            updateMatches(playlist)
+            updateAvailability(playlist)
+        }
         .onChange(of: query) { _, _ in updateMatches(playlist) }
-        .onChange(of: playlist.itemIDs) { _, _ in updateMatches(playlist) }
-        .onChange(of: app.library.catalog.updatedAt) { _, _ in updateMatches(playlist) }
+        .onChange(of: playlist.itemIDs) { _, _ in
+            updateMatches(playlist)
+            updateAvailability(playlist)
+        }
+        .onChange(of: app.library.catalog.updatedAt) { _, _ in
+            updateMatches(playlist)
+            updateAvailability(playlist)
+        }
+        .onChange(of: app.downloads.readyIDs.count) { _, _ in updateAvailability(playlist) }
+        .onChange(of: app.network.isConnected) { _, _ in updateAvailability(playlist) }
     }
 
     private var emptyMessage: String {
@@ -639,10 +653,20 @@ private struct PlaylistView: View {
         }
     }
 
-    private func estimate(_ playlist: PlaylistRecord) -> String {
-        let assets = playlist.itemIDs.compactMap { app.library.catalog.mediaByID[$0]?.asset }
-        let bytes = DownloadRecord.estimatedBytes(assets, verifiedHashes: Set(app.downloads.records.values.filter(\.isReady).map(\.asset.sha256)))
-        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    private func updateAvailability(_ playlist: PlaylistRecord) {
+        let catalogIDs = destination.importedID.map { [$0] } ?? []
+        let personalIDs = destination.importedID == nil ? playlist.itemIDs : nil
+        availableCount = app.library.catalog.queue(playlistIDs: catalogIDs, localIDs: app.downloads.readyIDs,
+            offlineOnly: !app.network.isConnected, within: personalIDs).count
+        if destination.importedID != nil {
+            let assets = playlist.itemIDs.compactMap { app.library.catalog.mediaByID[$0]?.asset }
+            let verifiedHashes = Set(app.downloads.records.values.filter(\.isReady).map(\.asset.sha256))
+            let bytes = DownloadRecord.estimatedBytes(assets, verifiedHashes: verifiedHashes)
+            offlineEstimate = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        } else {
+            offlineEstimate = ""
+        }
+        hasComputedAvailability = true
     }
     private func updateMatches(_ playlist: PlaylistRecord) { matches = app.library.catalog.search(query, within: playlist.itemIDs) }
     private func play(_ catalogIDs: [String], within personalIDs: [String]?, shuffle: Bool) {

@@ -248,28 +248,46 @@ final class NativeStreamingPlaybackTests: XCTestCase {
         try await until { service.player.items().count == 2 }
         let stagedNext = try XCTUnwrap(service.player.items().dropFirst().first)
         XCTAssertEqual((stagedNext.asset as? AVURLAsset)?.url.lastPathComponent, "b.mp4")
+        XCTAssertEqual(service.player.actionAtItemEnd, .pause, "Dragging the feed must hold automatic advancement")
+        service.isInteractingWithFeed = false
+        XCTAssertEqual(service.player.actionAtItemEnd, .advance,
+                       "Native streaming with a staged next item and no prepared PCM must advance seamlessly")
+        service.isInteractingWithFeed = true
+        XCTAssertEqual(service.player.actionAtItemEnd, .pause)
         let nativeBeforeWarm = service.player.currentTime().seconds
         await gate.release()
         try await until { service.preparedAudioCount == 2 }
+        service.isInteractingWithFeed = false
+        XCTAssertEqual(service.player.actionAtItemEnd, .pause,
+                       "Once PCM is prepared for the next clip, handoff stays controlled instead of overlapping native audio")
+        service.isInteractingWithFeed = true
         try await until {
             service.player.currentItem === remoteItem && service.player.rate > 0
                 && service.player.currentTime().seconds > nativeBeforeWarm + 0.1
         }
+        var cachedByID: [String: URL] = [:]
         for record in records {
             let cached = await cache.file(for: try XCTUnwrap(record.asset))
-            let hash = try AppFiles.hash(try XCTUnwrap(cached))
+            let cachedURL = try XCTUnwrap(cached)
+            cachedByID[record.id] = cachedURL
+            let hash = try AppFiles.hash(cachedURL)
             XCTAssertEqual(hash.sha256, record.asset?.sha256)
             XCTAssertEqual(hash.size, record.asset?.byteSize)
         }
         XCTAssertTrue(service.player.currentItem === remoteItem, "Warming must preserve the advancing native stream")
-        XCTAssertTrue(service.player.items().dropFirst().first === stagedNext, "Caching the current clip must not evict the next video")
+        let warmedNext = try XCTUnwrap(service.player.items().dropFirst().first)
+        XCTAssertFalse(warmedNext === stagedNext, "Warming the next clip must upgrade its staged video from HTTP to its verified local file")
+        XCTAssertEqual((warmedNext.asset as? AVURLAsset)?.url, cachedByID[fixture.bID],
+                       "Caching the current clip must keep the verified local next video staged")
         XCTAssertFalse(service.audioEngineRunning)
         XCTAssertTrue(fixture.downloads.readyIDs.isEmpty)
 
         service.next()
         let b = try XCTUnwrap(audio.entry(for: fixture.bID))
         try await until { service.audioSnapshot.token == b.token && service.audioSnapshot.frame > 0 && !service.isLoading }
-        XCTAssertTrue(service.player.currentItem === stagedNext, "The next selection must reuse its prepared video")
+        XCTAssertTrue(service.player.currentItem === warmedNext, "The next selection must reuse its prepared local video")
+        XCTAssertEqual((service.player.currentItem?.asset as? AVURLAsset)?.url, cachedByID[fixture.bID],
+                       "Prepared PCM audio must pair with local SSD video, never HTTP streaming")
         XCTAssertTrue(service.player.isMuted, "Prepared PCM must be the sole audible owner")
         XCTAssertTrue(service.audioEngineRunning)
         let engine = ObjectIdentifier(audio.graph.engine)

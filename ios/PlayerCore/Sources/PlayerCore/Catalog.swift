@@ -26,7 +26,8 @@ public struct AssetReference: Codable, Hashable, Sendable {
     public func validate() throws {
         guard !driveID.isEmpty, !itemID.isEmpty, byteSize > 0, !fileName.isEmpty,
               !fileName.contains("/"), !fileName.contains("\\"), fileName != ".", fileName != "..",
-              sha256.count == 64, sha256.allSatisfy({ "0123456789abcdef".contains($0) }) else {
+              sha256.utf8.count == 64,
+              sha256.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }) else {
             throw CatalogError.invalid("Invalid asset identity, path, size or checksum.")
         }
     }
@@ -110,16 +111,20 @@ public struct StreamQualityIndex: Decodable, Sendable {
 
     public func applying(to catalog: LibraryCatalog) throws -> LibraryCatalog {
         guard version == 1, libraryId == catalog.libraryID else { return catalog }
+        var changed = false
         let media = catalog.media.map { original -> MediaRecord in
             guard original.status == .ready, let enhancement = items[original.id], enhancement.matches(original.asset) else {
                 return original
             }
+            if original.streamEnhancement == enhancement { return original }
+            changed = true
             var item = original
             item.streamEnhancement = enhancement
             return item
         }
-        return try LibraryCatalog(libraryID: catalog.libraryID, media: media, playlists: catalog.playlists,
-                                  updatedAt: catalog.updatedAt, schemaVersion: catalog.schemaVersion)
+        guard changed else { return catalog }
+        return LibraryCatalog(validatedLibraryID: catalog.libraryID, media: media, playlists: catalog.playlists,
+                              updatedAt: catalog.updatedAt, schemaVersion: catalog.schemaVersion)
     }
 }
 
@@ -133,6 +138,34 @@ public struct PlaylistRecord: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+private final class CatalogSearchIndex: @unchecked Sendable {
+    private let lock = NSLock()
+    private var terms: [String: String]?
+
+    func terms(for media: [MediaRecord]) -> [String: String] {
+        lock.lock()
+        if let cached = terms {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        var built: [String: String] = [:]
+        built.reserveCapacity(media.count)
+        for item in media {
+            built[item.id] = (item.title + " " + item.creator)
+                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        }
+        lock.lock()
+        if let cached = terms {
+            lock.unlock()
+            return cached
+        }
+        terms = built
+        lock.unlock()
+        return built
+    }
+}
+
 public struct LibraryCatalog: Codable, Sendable {
     public let schemaVersion: Int
     public let libraryID: String
@@ -140,7 +173,7 @@ public struct LibraryCatalog: Codable, Sendable {
     public let media: [MediaRecord]
     public let playlists: [PlaylistRecord]
     public let mediaByID: [String: MediaRecord]
-    private let searchTerms: [String: String]
+    private let searchIndex = CatalogSearchIndex()
     enum CodingKeys: String, CodingKey {
         case schemaVersion, libraryID = "libraryId", updatedAt, media, playlists
     }
@@ -148,27 +181,48 @@ public struct LibraryCatalog: Codable, Sendable {
     public init(libraryID: String, media: [MediaRecord], playlists: [PlaylistRecord],
                 updatedAt: String = ISO8601DateFormatter().string(from: Date()), schemaVersion: Int = 1) throws {
         guard schemaVersion == 1 else { throw CatalogError.invalid("Unsupported library version.") }
-        let ids = Set(media.map(\.id))
-        guard !libraryID.isEmpty, !updatedAt.isEmpty, ids.count == media.count, !ids.contains(""),
-              Set(playlists.map(\.id)).count == playlists.count else {
+        var byID: [String: MediaRecord] = [:]
+        byID.reserveCapacity(media.count)
+        guard !libraryID.isEmpty, !updatedAt.isEmpty else {
             throw CatalogError.invalid("Library contains missing or duplicate identities.")
         }
         for item in media {
+            guard !item.id.isEmpty, byID[item.id] == nil else {
+                throw CatalogError.invalid("Library contains missing or duplicate identities.")
+            }
             guard item.duration.isFinite, item.duration >= 0, item.status != .ready || item.asset != nil else {
                 throw CatalogError.invalid("Ready media needs a complete asset and valid duration.")
             }
             try item.asset?.validate(); try item.original?.validate(); try item.artwork?.validate()
+            byID[item.id] = item
         }
+        var playlistIDs = Set<String>()
+        playlistIDs.reserveCapacity(playlists.count)
         for playlist in playlists {
-            guard !playlist.id.isEmpty, Set(playlist.itemIDs).count == playlist.itemIDs.count,
-                  playlist.itemIDs.allSatisfy(ids.contains) else {
-                throw CatalogError.invalid("Playlist contains duplicate or missing media.")
+            guard !playlist.id.isEmpty, playlistIDs.insert(playlist.id).inserted else {
+                throw CatalogError.invalid("Library contains missing or duplicate identities.")
+            }
+            var seenItems = Set<String>()
+            seenItems.reserveCapacity(playlist.itemIDs.count)
+            for itemID in playlist.itemIDs {
+                guard byID[itemID] != nil, seenItems.insert(itemID).inserted else {
+                    throw CatalogError.invalid("Playlist contains duplicate or missing media.")
+                }
             }
         }
         self.schemaVersion = schemaVersion; self.libraryID = libraryID; self.updatedAt = updatedAt
         self.media = media; self.playlists = playlists
-        mediaByID = Dictionary(uniqueKeysWithValues: media.map { ($0.id, $0) })
-        searchTerms = Dictionary(uniqueKeysWithValues: media.map { ($0.id, ($0.title + " " + $0.creator).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)) })
+        mediaByID = byID
+    }
+
+    fileprivate init(validatedLibraryID: String, media: [MediaRecord], playlists: [PlaylistRecord],
+                     updatedAt: String, schemaVersion: Int) {
+        self.schemaVersion = schemaVersion; self.libraryID = validatedLibraryID; self.updatedAt = updatedAt
+        self.media = media; self.playlists = playlists
+        var byID: [String: MediaRecord] = [:]
+        byID.reserveCapacity(media.count)
+        for item in media { byID[item.id] = item }
+        mediaByID = byID
     }
 
     public init(from decoder: Decoder) throws {
@@ -182,6 +236,48 @@ public struct LibraryCatalog: Codable, Sendable {
 
     public static func decode(_ data: Data) throws -> LibraryCatalog { try JSONDecoder().decode(Self.self, from: data) }
 
+    /// Preserve verified stream enhancements from a prior catalog when a refresh
+    /// could not fetch the optional quality index transiently.
+    public func preservingStreamEnhancements(from previous: LibraryCatalog) -> LibraryCatalog {
+        guard libraryID == previous.libraryID, !previous.media.isEmpty else { return self }
+        var changed = false
+        let updated = media.map { original -> MediaRecord in
+            guard original.status == .ready, original.streamEnhancement == nil,
+                  let prior = previous.mediaByID[original.id]?.streamEnhancement,
+                  prior.matches(original.asset) else {
+                return original
+            }
+            changed = true
+            var item = original
+            item.streamEnhancement = prior
+            return item
+        }
+        guard changed else { return self }
+        return LibraryCatalog(validatedLibraryID: libraryID, media: updated, playlists: playlists,
+                              updatedAt: updatedAt, schemaVersion: schemaVersion)
+    }
+
+    /// Return only the cloud portion of the catalog with stream enhancements
+    /// cleared so a fresh quality index can be applied without duplicating
+    /// locally imported items or retaining removed enhancements.
+    public func withoutLocalItemsOrStreamEnhancements() -> LibraryCatalog {
+        let cloudMedia: [MediaRecord] = media.compactMap { item in
+            guard !item.id.hasPrefix("local:") else { return nil }
+            var copy = item
+            copy.streamEnhancement = nil
+            return copy
+        }
+        let cloudIDs = Set(cloudMedia.map(\.id))
+        let cloudPlaylists: [PlaylistRecord] = playlists.compactMap { playlist in
+            guard !playlist.id.hasPrefix("local:") else { return nil }
+            let filtered = playlist.itemIDs.filter { cloudIDs.contains($0) }
+            if filtered.count == playlist.itemIDs.count { return playlist }
+            return PlaylistRecord(id: playlist.id, name: playlist.name, itemIDs: filtered)
+        }
+        return LibraryCatalog(validatedLibraryID: libraryID, media: cloudMedia, playlists: cloudPlaylists,
+                              updatedAt: updatedAt, schemaVersion: schemaVersion)
+    }
+
     public func queue(playlistIDs: [String], localIDs: Set<String> = [], offlineOnly: Bool = false,
                       within itemIDs: [String]? = nil) -> [String] {
         let selected = Set(playlistIDs)
@@ -194,9 +290,15 @@ public struct LibraryCatalog: Codable, Sendable {
     }
 
     public func search(_ query: String, within ids: [String]? = nil) -> [MediaRecord] {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            guard let ids else { return media }
+            return ids.compactMap { mediaByID[$0] }
+        }
+        let needle = trimmed.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        let terms = searchIndex.terms(for: media)
         return (ids ?? media.map(\.id)).compactMap { id in
-            guard needle.isEmpty || searchTerms[id]?.contains(needle) == true else { return nil }
+            guard terms[id]?.contains(needle) == true else { return nil }
             return mediaByID[id]
         }
     }
