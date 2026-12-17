@@ -11,8 +11,8 @@ import subprocess
 import sys
 import tempfile
 SOURCE_BASE = "afad5c9e6fbb25d7cbd53d58033da912ea096ddc"
-SOURCE = "b5127ce96262d8b3301f330fa60eae61cead7cf6"
-APP_TREE = "1adb8039107181a375d6db20243e5b82319339a7"
+SOURCE = "bf1206acba00ba01ac88a581687d70d38a76bc07"
+APP_TREE = "a069f066ad18550f3b625afeafe62c973624bff4"
 BASE_APP_TREE = "a0e4b4878818255cfed9a47eb1069132348d544e"
 CORE_TREE = "653cb6cf3a0135cf3793801bc3880d8fc2456261"
 SIGNER_SHA = "ead74c3e3ca0938bdff58d4f09448ece01ac790388fda946bdc2e986f33d2e14"
@@ -43,6 +43,7 @@ SOURCE_CHANGES = (
     'ios/OfflineTikTokPlayerTests/NativeStreamingPlaybackTests.swift',
     'ios/OfflineTikTokPlayerTests/PlaybackPresentationPolicyTests.swift',
     'ios/OfflineTikTokPlayerTests/SpeakerAudioTests.swift',
+    'ios/OfflineTikTokPlayerUITests/PlayerShellTests.swift',
     'ios/PlayerCore/Sources/PlayerCore/AssetURLCache.swift',
     'ios/PlayerCore/Sources/PlayerCore/Catalog.swift',
     'ios/PlayerCore/Sources/PlayerCore/PersonalLibrary.swift',
@@ -279,7 +280,7 @@ NATIVE_PROOFS = (
     (44717676441, "7d30dccbdaf8d909c1076c26e300f79bff3192ad", ".github/workflows/loop-picture-recovery.yml", "codex/verify-current-player-startup"),
     (45126640664, "ce8553dfceb8416f7b4272dea57b91c2cc1a9f78", ".github/workflows/loop-picture-recovery.yml", "codex/smooth-video-fix"),
     (45216759712, SOURCE_BASE, ".github/workflows/loop-picture-recovery.yml", "codex/library-ui-overhaul"),
-    (49980504279, SOURCE, ".github/workflows/loop-picture-recovery.yml", "fix/audio-silence-recovery"),
+    (50037771469, SOURCE, ".github/workflows/loop-picture-recovery.yml", "fix/audio-silence-recovery"),
 )
 
 

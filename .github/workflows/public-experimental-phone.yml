@@ -1,5 +1,5 @@
 name: Experimental owner phone build
-run-name: Owner-only crash/Jetsam stability & auto-sync fix (Build 40.4)
+run-name: Owner-only Clear display & default Loop one update (Build 40.5)
 on:
   workflow_dispatch:
     inputs:
@@ -48,7 +48,7 @@ jobs:
       - name: Read frozen playback candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: b5127ce96262d8b3301f330fa60eae61cead7cf6
+          ref: bf1206acba00ba01ac88a581687d70d38a76bc07
           fetch-depth: 2
           path: candidate
           persist-credentials: false
@@ -79,7 +79,7 @@ jobs:
       - name: Read frozen playback candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: b5127ce96262d8b3301f330fa60eae61cead7cf6
+          ref: bf1206acba00ba01ac88a581687d70d38a76bc07
           fetch-depth: 2
           path: candidate
           persist-credentials: false
