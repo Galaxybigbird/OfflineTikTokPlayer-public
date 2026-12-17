@@ -1,5 +1,6 @@
 import XCTest
 import AVFoundation
+import CoreMedia
 import UIKit
 import PlayerCore
 @testable import OfflineTikTokPlayer
@@ -248,28 +249,46 @@ final class NativeStreamingPlaybackTests: XCTestCase {
         try await until { service.player.items().count == 2 }
         let stagedNext = try XCTUnwrap(service.player.items().dropFirst().first)
         XCTAssertEqual((stagedNext.asset as? AVURLAsset)?.url.lastPathComponent, "b.mp4")
+        XCTAssertEqual(service.player.actionAtItemEnd, .pause, "Dragging the feed must hold automatic advancement")
+        service.isInteractingWithFeed = false
+        XCTAssertEqual(service.player.actionAtItemEnd, .advance,
+                       "Native streaming with a staged next item and no prepared PCM must advance seamlessly")
+        service.isInteractingWithFeed = true
+        XCTAssertEqual(service.player.actionAtItemEnd, .pause)
         let nativeBeforeWarm = service.player.currentTime().seconds
         await gate.release()
         try await until { service.preparedAudioCount == 2 }
+        service.isInteractingWithFeed = false
+        XCTAssertEqual(service.player.actionAtItemEnd, .pause,
+                       "Once PCM is prepared for the next clip, handoff stays controlled instead of overlapping native audio")
+        service.isInteractingWithFeed = true
         try await until {
             service.player.currentItem === remoteItem && service.player.rate > 0
                 && service.player.currentTime().seconds > nativeBeforeWarm + 0.1
         }
+        var cachedByID: [String: URL] = [:]
         for record in records {
             let cached = await cache.file(for: try XCTUnwrap(record.asset))
-            let hash = try AppFiles.hash(try XCTUnwrap(cached))
+            let cachedURL = try XCTUnwrap(cached)
+            cachedByID[record.id] = cachedURL
+            let hash = try AppFiles.hash(cachedURL)
             XCTAssertEqual(hash.sha256, record.asset?.sha256)
             XCTAssertEqual(hash.size, record.asset?.byteSize)
         }
         XCTAssertTrue(service.player.currentItem === remoteItem, "Warming must preserve the advancing native stream")
-        XCTAssertTrue(service.player.items().dropFirst().first === stagedNext, "Caching the current clip must not evict the next video")
+        let warmedNext = try XCTUnwrap(service.player.items().dropFirst().first)
+        XCTAssertFalse(warmedNext === stagedNext, "Warming the next clip must upgrade its staged video from HTTP to its verified local file")
+        XCTAssertEqual((warmedNext.asset as? AVURLAsset)?.url, cachedByID[fixture.bID],
+                       "Caching the current clip must keep the verified local next video staged")
         XCTAssertFalse(service.audioEngineRunning)
         XCTAssertTrue(fixture.downloads.readyIDs.isEmpty)
 
         service.next()
         let b = try XCTUnwrap(audio.entry(for: fixture.bID))
         try await until { service.audioSnapshot.token == b.token && service.audioSnapshot.frame > 0 && !service.isLoading }
-        XCTAssertTrue(service.player.currentItem === stagedNext, "The next selection must reuse its prepared video")
+        XCTAssertTrue(service.player.currentItem === warmedNext, "The next selection must reuse its prepared local video")
+        XCTAssertEqual((service.player.currentItem?.asset as? AVURLAsset)?.url, cachedByID[fixture.bID],
+                       "Prepared PCM audio must pair with local SSD video, never HTTP streaming")
         XCTAssertTrue(service.player.isMuted, "Prepared PCM must be the sole audible owner")
         XCTAssertTrue(service.audioEngineRunning)
         let engine = ObjectIdentifier(audio.graph.engine)
@@ -431,6 +450,36 @@ final class NativeStreamingPlaybackTests: XCTestCase {
         XCTAssertNil(service.message)
         print("STREAM_START_RECOVERY freshLookups=\(refreshes) unansweredRequests=\(server.snapshot().stalled) position=\(service.clock.position)")
         service.pause()
+    }
+
+    func testIsolatedVideoRecoveryWorksOnHTTPStreamWithoutStallException() async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        let sourceURL = try XCTUnwrap(fixture.savedURLs[fixture.aID])
+        let media = try Data(contentsOf: sourceURL)
+        let server = try HTTPPlaybackFixtureServer(files: ["/video.mp4": media])
+        let base = try await server.start()
+        addTeardownBlock { server.stop() }
+
+        let sourceItem = AVPlayerItem(url: base.appendingPathComponent("video.mp4"))
+        let recovery = try await IsolatedVideoRecovery.prepare(from: sourceItem)
+        defer { _ = recovery.close() }
+        XCTAssertFalse(recovery.player.automaticallyWaitsToMinimizeStalling,
+                       "IsolatedVideoRecovery must disable stall-waiting so setRate(_:time:atHostTime:) never throws NSInvalidArgumentException on HTTP streams")
+
+        var created: CMTimebase?
+        XCTAssertEqual(CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault,
+                                                       sourceClock: CMClockGetHostTimeClock(),
+                                                       timebaseOut: &created), noErr)
+        let clock = try XCTUnwrap(created)
+        CMTimebaseSetTime(clock, time: CMTime(seconds: 0.4, preferredTimescale: 48_000))
+        CMTimebaseSetRate(clock, rate: 1)
+
+        var aligned = false
+        recovery.synchronize(to: clock, playing: true, force: true) { aligned = true }
+        try await until { aligned }
+        XCTAssertTrue(aligned)
+        XCTAssertGreaterThan(recovery.player.rate, 0)
     }
 
     private func until(timeout: Duration = .seconds(5), _ condition: () -> Bool) async throws {

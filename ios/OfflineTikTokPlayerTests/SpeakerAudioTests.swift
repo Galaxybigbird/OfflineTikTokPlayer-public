@@ -161,6 +161,99 @@ final class SpeakerAudioTests: XCTestCase {
         XCTAssertNil(SpeakerAudioMix.make(tracks: []))
     }
 
+    func testNativePlaybackAttachesSpeakerMixBeforePlayStartsWithoutMidStreamReplacement() async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        var loadsByItem: [ObjectIdentifier: Int] = [:]
+        let speaker = SpeakerAudioController { item in
+            loadsByItem[ObjectIdentifier(item), default: 0] += 1
+            return try? await item.asset.loadTracks(withMediaType: .audio)
+        }
+        let service = fixture.own(PlaybackService(library: fixture.library, downloads: fixture.downloads,
+            cloud: fixture.cloud, bookmarkURL: fixture.bookmark, activateSession: {},
+            speakerAudio: speaker, audioRoutes: { [.builtInSpeaker] },
+            preparePCM: { _, _, _, _ in throw ContinuousPCMDecoder.Failure.unsupportedPCM }))
+        service.speakerSound = true
+        service.isInteractingWithFeed = true
+        service.start(playlistIDs: [fixture.playlist], at: fixture.aID)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+        while !(service.player.currentItem?.status == .readyToPlay && service.player.rate > 0), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let item = try XCTUnwrap(service.player.currentItem)
+        XCTAssertGreaterThan(service.player.rate, 0)
+        let initialMix = try XCTUnwrap(item.audioMix, "audioMix must already be attached before AVPlayer starts playing")
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertTrue(item.audioMix === initialMix, "audioMix must never be rebuilt mid-playback")
+        XCTAssertEqual(loadsByItem[ObjectIdentifier(item)], 1, "Tracks should load once before enqueue, not again after readyToPlay")
+        service.pause()
+    }
+
+    func testSpeakerTapStateRejectsZeroSampleRateAndHandlesUnprepareSafely() {
+        let state = SpeakerTapState()
+        var invalid = AudioStreamBasicDescription(
+            mSampleRate: 0,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        state.prepare(invalid)
+        var samples: [Float] = [0.25, -0.25, 0.5, -0.5]
+        samples.withUnsafeMutableBytes { raw in
+            var list = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(raw.count), mData: raw.baseAddress)
+            )
+            state.process(&list, frames: 2, reset: true)
+        }
+        XCTAssertEqual(samples, [0.25, -0.25, 0.5, -0.5], "Invalid zero sample rate must pass audio through untouched")
+        invalid.mSampleRate = 48_000
+        state.prepare(invalid)
+        state.unprepare()
+        samples.withUnsafeMutableBytes { raw in
+            var list = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(raw.count), mData: raw.baseAddress)
+            )
+            state.process(&list, frames: 2, reset: true)
+        }
+        XCTAssertEqual(samples, [0.25, -0.25, 0.5, -0.5], "Unprepared tap state must safely pass audio through")
+
+        // Concurrent prepare/unprepare vs process must never trigger Swift exclusivity traps.
+        let validFormat = invalid
+        let group = DispatchGroup()
+        let controlQueue = DispatchQueue(label: "test.speaker.control")
+        let renderQueue = DispatchQueue(label: "test.speaker.render")
+        group.enter()
+        controlQueue.async {
+            defer { group.leave() }
+            for index in 0..<400 {
+                if index.isMultiple(of: 2) { state.prepare(validFormat) }
+                else { state.unprepare() }
+            }
+        }
+        group.enter()
+        renderQueue.async {
+            defer { group.leave() }
+            var buf: [Float] = [0.25, -0.25, 0.5, -0.5, 0.1, -0.1, 0.2, -0.2]
+            for index in 0..<800 {
+                buf.withUnsafeMutableBytes { raw in
+                    var list = AudioBufferList(
+                        mNumberBuffers: 1,
+                        mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(raw.count), mData: raw.baseAddress)
+                    )
+                    state.process(&list, frames: 4, reset: index.isMultiple(of: 16))
+                }
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+    }
+
     private func decode(asset: AVAsset, tracks: [AVAssetTrack], mix: AVAudioMix?) throws -> [Float] {
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [

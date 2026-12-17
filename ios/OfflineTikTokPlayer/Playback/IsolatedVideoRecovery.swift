@@ -29,6 +29,8 @@ final class IsolatedVideoRecovery {
         self.item = item; self.resource = resource
         player = AVPlayer(playerItem: item)
         player.isMuted = true; player.volume = 0
+        // AVPlayer.setRate(_:time:atHostTime:) throws an uncatchable NSInvalidArgumentException
+        // when automaticallyWaitsToMinimizeStalling is true (including remote HTTPS streams).
         player.automaticallyWaitsToMinimizeStalling = false
         player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
     }
@@ -125,8 +127,9 @@ final class IsolatedVideoRecovery {
             defer { self.pendingAlignments[request] = nil }
             guard !self.closed, self.revision == request else { return }
             let finished = await withCheckedContinuation { continuation in
+                let once = OneShotSeekContinuation(continuation)
                 self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) {
-                    continuation.resume(returning: $0)
+                    once.resume(returning: $0)
                 }
             }
             guard finished, !Task.isCancelled, !self.closed, self.revision == request else {
@@ -183,11 +186,17 @@ final class IsolatedVideoRecovery {
         cancelAlignment()
         player.pause()
         player.replaceCurrentItem(with: nil)
+        if let urlAsset = item.asset as? AVURLAsset, !urlAsset.url.isFileURL {
+            urlAsset.cancelLoading()
+        }
         resource.retire()
         return pendingWork()
     }
 
     private func applyPostSeekStart(_ start: VideoClockSync.PostSeekStart, atHostTime host: CMTime) {
+        if player.automaticallyWaitsToMinimizeStalling {
+            player.automaticallyWaitsToMinimizeStalling = false
+        }
         switch start {
         case .playImmediately(let rate):
             player.setRate(rate, time: .invalid, atHostTime: host)
@@ -214,4 +223,21 @@ final class IsolatedVideoRecovery {
     }
 
     private enum Failure: Error { case preparation }
+}
+
+private final class OneShotSeekContinuation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+
+    init(_ continuation: CheckedContinuation<Bool, Never>) {
+        self.continuation = continuation
+    }
+
+    func resume(returning value: Bool) {
+        lock.lock()
+        let active = continuation
+        continuation = nil
+        lock.unlock()
+        active?.resume(returning: value)
+    }
 }

@@ -13,6 +13,7 @@ struct PlaybackPresentationPolicy {
 
     private(set) var audioOnly: Bool
     private(set) var applicationIsActive = true
+    private(set) var playerSurfaceVisible = true
     private(set) var pictureInPictureIsActive = false
     private(set) var pictureInPictureIsPossible = false
     private(set) var pictureInPictureIsSuspended = false
@@ -32,10 +33,23 @@ struct PlaybackPresentationPolicy {
     var presentation: Presentation {
         if audioOnly { return .audioOnly }
         if pictureInPictureIsActive && !pictureInPictureIsSuspended { return .pictureInPicture }
+        if !playerSurfaceVisible { return .audioOnly }
         // Give automatic PiP its transition window. Backgrounding alone must
         // not pause the muted video before AVKit can finish starting PiP.
         if !applicationIsActive && restoreInlineOnActivation { return .audioOnly }
         return .inlineVideo
+    }
+
+    /// Suspend inline video decoding while the user is browsing Library or Downloads
+    /// so a detached display layer does not trigger false picture-recovery cycles or GPU work.
+    mutating func setPlayerSurfaceVisible(_ visible: Bool) -> Actions {
+        guard playerSurfaceVisible != visible else { return Actions() }
+        playerSurfaceVisible = visible
+        guard !audioOnly, !pictureInPictureIsActive else { return Actions() }
+        if visible && applicationIsActive {
+            return Actions(restoreInlineVideo: true)
+        }
+        return Actions()
     }
 
     mutating func setAudioOnly(_ enabled: Bool) -> Actions {
@@ -56,10 +70,18 @@ struct PlaybackPresentationPolicy {
         return Actions(stopPictureInPicture: audioOnly && pictureInPictureIsActive)
     }
 
+    /// End the background PiP startup window when PiP did not activate, stopping
+    /// background GPU/video decode work while audio keeps playing.
+    mutating func backgroundVideoWindowExpired() -> Actions {
+        guard !applicationIsActive, !audioOnly, !pictureInPictureIsActive else { return Actions() }
+        restoreInlineOnActivation = true
+        return Actions()
+    }
+
     mutating func applicationDidBecomeActive() -> Actions {
         guard !applicationIsActive else { return Actions() }
         applicationIsActive = true
-        let restore = !audioOnly && restoreInlineOnActivation
+        let restore = !audioOnly && restoreInlineOnActivation && playerSurfaceVisible
         restoreInlineOnActivation = false
         return Actions(stopPictureInPicture: restore && pictureInPictureIsActive,
                        restoreInlineVideo: restore)

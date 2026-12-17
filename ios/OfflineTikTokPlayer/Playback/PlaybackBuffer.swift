@@ -72,11 +72,23 @@ final class PlaybackBuffer {
     func resource(for item: AVPlayerItem) -> ContinuousPictureInPicture.PreparedVideoResource? {
         videoResources.first { $0.item === item && $0.isAttached && !$0.isRetired }
     }
+    private func cancelUnreferencedRemoteAsset(of item: AVPlayerItem?) {
+        guard let urlAsset = item?.asset as? AVURLAsset, !urlAsset.url.isFileURL else { return }
+        let keptAssets = Set([active, next, loopReserve, previous].compactMap { $0?.item.asset }.map(ObjectIdentifier.init))
+        if !keptAssets.contains(ObjectIdentifier(urlAsset)) {
+            urlAsset.cancelLoading()
+        }
+    }
+
     private func retireReleased(_ candidates: [ContinuousPictureInPicture.PreparedVideoResource]) {
         var seen = Set<ObjectIdentifier>()
         for resource in candidates where seen.insert(ObjectIdentifier(resource)).inserted {
             // Re-read final slots after each retirement's SDK calls, which may notify observers.
-            if !videoResources.contains(where: { $0 === resource }) { resource.retire() }
+            if !videoResources.contains(where: { $0 === resource }) {
+                let item = resource.item
+                resource.retire()
+                cancelUnreferencedRemoteAsset(of: item)
+            }
         }
     }
     /// Metadata only; the consuming advance still validates the live item/owner.
@@ -87,6 +99,29 @@ final class PlaybackBuffer {
     func hasPrepared(_ mediaID: String) -> Bool {
         guard let next else { return false }
         return next.mediaID == mediaID && next.item.status != .failed && player.items().dropFirst().first === next.item
+    }
+
+    func hasPreparedWithVideoResource(_ mediaID: String, allowLocal: Bool) -> Bool {
+        guard let next else { return false }
+        return next.mediaID == mediaID && next.item.status != .failed
+            && next.videoResource != nil && (allowLocal || !next.isLocal)
+            && player.items().dropFirst().first === next.item
+    }
+
+    func hasLocalPrepared(_ mediaID: String) -> Bool {
+        guard let next else { return false }
+        return next.isLocal && next.mediaID == mediaID && next.item.status != .failed
+            && player.items().dropFirst().first === next.item
+    }
+
+    func hasLocalPrevious(_ mediaID: String) -> Bool {
+        guard let previous else { return false }
+        return previous.isLocal && previous.mediaID == mediaID && previous.item.status != .failed
+    }
+
+    func discardRemoteNeighbors() {
+        if next?.isLocal == false { discardNext() }
+        if previous?.isLocal == false { discardPrevious() }
     }
 
     #if DEBUG
@@ -219,6 +254,7 @@ final class PlaybackBuffer {
                                 needsRewind: repeating, reachedEnd: !repeating, videoResource: last.videoResource)
             next = nil
             player.pause()
+            guard player.canInsert(last.item, after: nil) else { return }
             player.insert(last.item, after: nil)
         } else { return }
         active = prepared; loopReserve = nil; updateEndAction()
@@ -256,7 +292,12 @@ final class PlaybackBuffer {
         active = item.flatMap { item in mediaID.map {
             Prepared(mediaID: $0, item: item, isLocal: isLocal, videoResource: installed)
         } }
-        if let item { player.insert(item, after: nil) }
+        if let item {
+            guard player.canInsert(item, after: nil) else {
+                active = nil; installed?.retire(); updateEndAction(); return false
+            }
+            player.insert(item, after: nil)
+        }
         updateEndAction()
         preparePreviousStart()
         return true
@@ -264,7 +305,13 @@ final class PlaybackBuffer {
 
     func discardNext() {
         let oldResources = videoResources
-        defer { retireReleased(oldResources) }
+        let removedNext = next?.item
+        let removedReserve = loopReserve?.item
+        defer {
+            retireReleased(oldResources)
+            cancelUnreferencedRemoteAsset(of: removedNext)
+            cancelUnreferencedRemoteAsset(of: removedReserve)
+        }
         for item in player.items().dropFirst() { player.remove(item) }
         next = nil; loopReserve = nil
         updateEndAction()
@@ -272,7 +319,11 @@ final class PlaybackBuffer {
 
     func discardPrevious() {
         let oldResources = videoResources
-        defer { retireReleased(oldResources) }
+        let removedPrevious = previous?.item
+        defer {
+            retireReleased(oldResources)
+            cancelUnreferencedRemoteAsset(of: removedPrevious)
+        }
         previous?.item.cancelPendingSeeks(); previous = nil
     }
 
@@ -332,7 +383,8 @@ final class PlaybackBuffer {
                        ifEligible: () -> Bool = { true }) -> Bool {
         let candidates = videoResources + [prepared.videoResource].compactMap { $0 }
         defer { retireReleased(candidates) }
-        guard ifEligible(), previous?.mediaID != prepared.mediaID else { return false }
+        guard ifEligible(),
+              previous?.mediaID != prepared.mediaID || (previous?.isLocal == false && prepared.isLocal) else { return false }
         previous?.item.cancelPendingSeeks()
         previous = nil
         retireReleased(candidates.filter { $0 !== prepared.videoResource })
@@ -363,7 +415,7 @@ final class PlaybackBuffer {
         guard !requireLocal || prepared.isLocal else { return false }
         if let next, next.mediaID == prepared.mediaID, next.item.status != .failed,
            player.items().dropFirst().first === next.item,
-           !(requireLocal && !next.isLocal && prepared.isLocal) { return false }
+           !(!next.isLocal && prepared.isLocal) { return false }
         discardNext()
         guard ifEligible(), player.canInsert(prepared.item, after: current) else { return false }
         var committed = prepared
@@ -374,7 +426,9 @@ final class PlaybackBuffer {
         #else
         committed.videoResource = videoPreparation?.install(ifEligible: ifEligible) ?? prepared.videoResource
         #endif
-        guard ifEligible() else { committed.videoResource?.retire(); return false }
+        guard ifEligible(), player.currentItem === current, player.canInsert(prepared.item, after: current) else {
+            committed.videoResource?.retire(); return false
+        }
         player.insert(prepared.item, after: current)
         next = committed
         updateEndAction()

@@ -16,14 +16,18 @@ struct RootView: View {
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
             if app.tab != .player, app.playback.current != nil { MiniPlayer() }
-            HStack {
-                tab(.player, icon: "play.rectangle.fill")
-                tab(.library, icon: "rectangle.stack.fill")
-                tab(.downloads, icon: "arrow.down.circle.fill")
+            if !app.isClearDisplayActive {
+                HStack {
+                    tab(.player, icon: "play.rectangle.fill")
+                    tab(.library, icon: "rectangle.stack.fill")
+                    tab(.downloads, icon: "arrow.down.circle.fill")
+                }
+                .padding(.top, 9).padding(.horizontal, 12).padding(.bottom, 3)
+                .background(Color.black)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            .padding(.top, 9).padding(.horizontal, 12).padding(.bottom, 3)
-            .background(Color.black)
         }
+        .animation(.easeInOut(duration: 0.2), value: app.isClearDisplayActive)
         .background(.black)
         .sheet(item: $app.sheet) { destination in
             switch destination {
@@ -43,10 +47,22 @@ struct RootView: View {
                 } catch { app.alert = error.localizedDescription }
             }
         }
-        .alert("Offline Player", isPresented: Binding(get: { app.alert != nil }, set: { if !$0 { app.alert = nil } })) {
+        .alert("Offline Player", isPresented: Binding(get: { app.alert != nil && app.sheet == nil }, set: { if !$0 { app.alert = nil } })) {
             Button("OK", role: .cancel) { app.alert = nil }
         } message: { Text(app.alert ?? "") }
+        .onAppear {
+            app.playback.setPlayerSurfaceVisible(app.tab == .player)
+        }
         .onChange(of: app.playback.message) { _, message in if let message { app.alert = message; app.playback.message = nil } }
+        .onChange(of: app.tab) { _, tab in
+            app.playback.setPlayerSurfaceVisible(tab == .player)
+            if tab != .player, app.isClearDisplay {
+                app.setClearDisplay(false)
+            }
+            if tab == .library, app.network.isConnected, app.account.hasSavedConnection {
+                Task { await app.library.refresh(silently: true) }
+            }
+        }
     }
 
     private func tab(_ tab: AppTab, icon: String) -> some View {

@@ -26,6 +26,7 @@ final class OfflineDownloads: NSObject {
     @ObservationIgnored private var verified = Set<String>()
     @ObservationIgnored private var lastProgress: [String: Date] = [:]
     @ObservationIgnored private var policyRestarts = Set<String>()
+    @ObservationIgnored private var consecutiveStartFailures = 0
     @ObservationIgnored private var backgroundGate = BackgroundTransferGate()
     @ObservationIgnored var backgroundCompletion: (() -> Void)? { didSet { finishBackgroundEvents() } }
     nonisolated private let staging: URL
@@ -114,7 +115,10 @@ final class OfflineDownloads: NSObject {
             }
         } catch { records = [:]; message = "Download checkpoints could not be read. Your cloud files are unchanged." }
         updateSummary()
-        network.didChange = { [weak self] in self?.pump() }
+        network.didChange = { [weak self] in
+            self?.consecutiveStartFailures = 0
+            self?.pump()
+        }
         guard allowsTransfers else { return }
         session.getAllTasks { [weak self] existing in
             Task { @MainActor in
@@ -126,7 +130,8 @@ final class OfflineDownloads: NSObject {
                 }
                 for id in Array(self.records.keys) {
                     self.records[id]?.prepareForRelaunch(hasBackgroundTask: self.tasks[id] != nil)
-                    if self.records[id]?.isReady == true, !FileManager.default.fileExists(atPath: self.fileURL(self.records[id]!.asset).path) {
+                    if let record = self.records[id], record.isReady,
+                       !FileManager.default.fileExists(atPath: self.fileURL(record.asset).path) {
                         self.records[id]?.state = .failed; self.records[id]?.error = "Offline copy is missing. Download it again."
                     }
                 }
@@ -137,11 +142,13 @@ final class OfflineDownloads: NSObject {
 
     private func updateSummary() {
         let completed = records.values.filter(\.isReady)
-        readyIDs = Set(completed.map(\.mediaID))
+        let nextReadyIDs = Set(completed.map(\.mediaID))
+        if nextReadyIDs != readyIDs { readyIDs = nextReadyIDs }
         let sorted = records.keys.sorted(by: >)
         if sorted != orderedIDs { orderedIDs = sorted }
         var hashes = Set<String>()
-        usedBytes = completed.reduce(0) { $0 + (hashes.insert($1.asset.sha256).inserted ? $1.asset.byteSize : 0) }
+        let nextUsedBytes = completed.reduce(0) { $0 + (hashes.insert($1.asset.sha256).inserted ? $1.asset.byteSize : 0) }
+        if nextUsedBytes != usedBytes { usedBytes = nextUsedBytes }
     }
     private func fileURL(_ asset: AssetReference) -> URL { files.appendingPathComponent(asset.sha256 + ".mp4") }
     private func resumeURL(_ asset: AssetReference) -> URL { transfers.appendingPathComponent(asset.sha256 + ".resume") }
@@ -164,12 +171,14 @@ final class OfflineDownloads: NSObject {
             records[item.id] = DownloadRecord(mediaID: item.id, asset: asset)
             retries.remove(item.id)
         }
+        consecutiveStartFailures = 0
         message = nil; persist(); pump()
     }
 
     func resume(_ id: String) {
         guard allowsTransfers else { return }
         guard records[id] != nil, records[id]?.isReady == false else { return }
+        consecutiveStartFailures = 0
         records[id]?.state = .queued; records[id]?.error = nil; retries.remove(id)
         persist(); pump()
     }
@@ -238,22 +247,30 @@ final class OfflineDownloads: NSObject {
 
     private func pump() {
         guard allowsTransfers else { return }
+        guard consecutiveStartFailures < 5 else { return }
         guard TransferNetworkPolicy(wifiOnly: wifiOnly).canSchedule(isConnected: network.isConnected, isWiFi: network.isWiFi) else { return }
         var busyHashes = Set(tasks.keys.compactMap { records[$0]?.asset.sha256 })
         busyHashes.formUnion(resolutionJobs.keys.compactMap { records[$0]?.asset.sha256 })
-        for record in records.values.filter({ $0.state == .queued }) {
+        var readyByHash: [String: DownloadRecord] = [:]
+        for value in records.values where value.isReady {
+            readyByHash[value.asset.sha256] = value
+        }
+        var changed = false
+        for record in records.values where record.state == .queued {
             guard tasks.count + resolutionJobs.count < 2 else { break }
             guard !busyHashes.contains(record.asset.sha256) else { continue }
-            if let ready = records.values.first(where: { $0.isReady && $0.asset.sha256 == record.asset.sha256 }) {
+            if let ready = readyByHash[record.asset.sha256] {
                 var copy = record; try? copy.finish(byteSize: ready.asset.byteSize, sha256: ready.asset.sha256); records[record.mediaID] = copy
+                changed = true
                 continue
             }
             busyHashes.insert(record.asset.sha256)
             records[record.mediaID]?.state = .resolving
+            changed = true
             backgroundGate.beginScheduling(record.mediaID)
             resolutionJobs[record.mediaID] = Task { [weak self] in await self?.start(record) }
         }
-        persist()
+        if changed { persist() }
     }
 
     private func start(_ record: DownloadRecord) async {
@@ -282,11 +299,13 @@ final class OfflineDownloads: NSObject {
                 task = session.downloadTask(withResumeData: checkpoint.data)
             }
             else { task = session.downloadTask(with: request) }
+            consecutiveStartFailures = 0
             task.taskDescription = id; tasks[id] = task
             records[id]?.state = .downloading; task.resume(); persist()
         } catch is CancellationError { /* The user paused this job. */ }
         catch {
             guard !Task.isCancelled else { return }
+            consecutiveStartFailures += 1
             if records[id]?.state != .paused { records[id]?.state = .failed; records[id]?.error = "Could not start download. Connect your account and retry." }
             persist()
         }

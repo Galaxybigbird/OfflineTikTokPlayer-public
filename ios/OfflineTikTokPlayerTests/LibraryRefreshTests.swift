@@ -190,4 +190,22 @@ final class LibraryRefreshTests: XCTestCase {
         await manual.value
         XCTAssertTrue(library.message?.contains("Network unavailable") == true)
     }
+
+    func testSilentRefreshKeepsStatusQuietAndNotifiesCatalogUpdates() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var continuation: CheckedContinuation<LibraryCatalog, Error>?
+        var updatedCounts: [Int] = []
+        let library = LibraryRepository(cloud: OneDriveClient(account: MicrosoftAccount()), catalogURL: url, fetchCatalog: {
+            return try await withCheckedThrowingContinuation { continuation = $0 }
+        })
+        library.didUpdateCatalog = { updatedCounts.append($0.media.count) }
+        let task = Task { await library.refresh(silently: true) }
+        while continuation == nil { await Task.yield() }
+        XCTAssertNil(library.refreshStatus, "Silent background refreshes must not flash a status banner")
+        continuation?.resume(returning: try LibraryCatalog(libraryID: "private",
+            media: [MediaRecord(id: "new-1", title: "New Video")], playlists: []))
+        await task.value
+        XCTAssertEqual(updatedCounts, [1])
+    }
 }

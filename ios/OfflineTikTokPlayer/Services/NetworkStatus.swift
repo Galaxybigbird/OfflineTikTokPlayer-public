@@ -10,10 +10,13 @@ final class NetworkStatus {
 
     init() {
         monitor.pathUpdateHandler = { [weak self] path in
+            let connected = path.status == .satisfied
+            let wifi = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
             Task { @MainActor in
-                self?.isConnected = path.status == .satisfied
-                self?.isWiFi = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
-                self?.didChange?()
+                guard let self, self.isConnected != connected || self.isWiFi != wifi else { return }
+                self.isConnected = connected
+                self.isWiFi = wifi
+                self.didChange?()
             }
         }
         monitor.start(queue: DispatchQueue(label: "player.network"))

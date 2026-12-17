@@ -112,6 +112,29 @@ public struct PlaybackQueue: Codable, Sendable {
     }
     public mutating func markUnavailable(_ id: String) { unavailable.insert(id); remaining.removeAll { $0 == id } }
 
+    /// Add newly synced media IDs into an active queue without interrupting the
+    /// current video, history, or existing shuffle order.
+    @discardableResult
+    public mutating func appendNewEligible(_ ids: [String]) -> Int {
+        guard !ids.isEmpty else { return 0 }
+        var known = Set(eligibleIDs)
+        var added: [String] = []
+        for id in ids where !id.isEmpty && known.insert(id).inserted {
+            added.append(id)
+        }
+        guard !added.isEmpty else { return 0 }
+        eligibleIDs.append(contentsOf: added)
+        if isShuffled {
+            for id in added {
+                let insertion = Int.random(in: 0...remaining.count, using: &generator)
+                remaining.insert(id, at: insertion)
+            }
+        } else {
+            remaining.append(contentsOf: added)
+        }
+        return added.count
+    }
+
     public mutating func reconcile(availableIDs: Set<String>) {
         let originalVisit = historyIndex + (historyVisitOffset ?? 0)
         let preceding = history.prefix(historyIndex + 1).filter(availableIDs.contains).count

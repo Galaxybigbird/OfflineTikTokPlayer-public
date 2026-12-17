@@ -7,11 +7,15 @@ final class PersonalLibraryTests: XCTestCase {
         let (defaults, name) = try isolatedDefaults()
         defer { defaults.removePersistentDomain(forName: name) }
         let library = PersonalLibrary(defaults: defaults)
+        XCTAssertFalse(library.hasHistory)
         library.recordPlayed("a")
+        XCTAssertTrue(library.hasHistory)
         library.recordPlayed("b")
         library.recordPlayed("a")
         library.recordPlayed("a")
-        XCTAssertEqual(PersonalLibrary(defaults: defaults).history, ["a", "b"])
+        let restored = PersonalLibrary(defaults: defaults)
+        XCTAssertEqual(restored.history, ["a", "b"])
+        XCTAssertTrue(restored.hasHistory)
     }
 
     @MainActor
@@ -19,17 +23,22 @@ final class PersonalLibraryTests: XCTestCase {
         let (defaults, name) = try isolatedDefaults()
         defer { defaults.removePersistentDomain(forName: name) }
         let library = PersonalLibrary(defaults: defaults)
+        XCTAssertFalse(library.hasLiked)
         let playlist = try library.createPlaylist(named: "  Fav 1\n", adding: "a")
         library.toggleLike("a")
+        XCTAssertTrue(library.hasLiked)
         library.toggleLike("b")
         library.toggleLike("a")
         try library.toggleMembership("b", in: playlist.id)
         let reopened = PersonalLibrary(defaults: defaults)
         XCTAssertEqual(reopened.liked, ["b"])
+        XCTAssertTrue(reopened.hasLiked)
         XCTAssertEqual(reopened.playlists, [PlaylistRecord(id: playlist.id, name: "Fav 1", itemIDs: ["a", "b"])])
         try reopened.toggleMembership("a", in: playlist.id)
         XCTAssertEqual(PersonalLibrary(defaults: defaults).playlists.first?.itemIDs, ["b"])
         XCTAssertEqual(reopened.liked, ["b"])
+        reopened.toggleLike("b")
+        XCTAssertFalse(reopened.hasLiked)
     }
 
     @MainActor

@@ -180,6 +180,48 @@ final class AudioOutputContinuityTests: XCTestCase {
         print("AUDIO_LOOP_SOAK loops=1000 mediaSeconds=100 minimumRMS=\(lowestRMS) underruns=\(renderer.snapshot.underrunFrames)")
     }
 
+    func testConfigurationChangeWhileEngineReportsRunningForceRestartsOutput() async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        let audio = ContinuousAudioPlayer()
+        let service = fixture.service(continuousAudio: audio)
+        service.start(playlistIDs: [fixture.playlist], at: fixture.aID)
+        try await until { service.audioSnapshot.frame > 4_800 && audio.graph.engine.isRunning }
+        let before = service.audioSnapshot
+        var restarted = false
+        audio.debugAfterEngineStart = {
+            audio.debugAfterEngineStart = nil
+            restarted = true
+        }
+        // Engine still reports isRunning == true when configuration changes.
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: audio.graph.engine)
+        try await until { restarted && service.audioSnapshot.frame > before.frame + 4_800 }
+        XCTAssertTrue(restarted, "Configuration change while isRunning==true must force-restart the audio engine")
+        XCTAssertTrue(service.audioEngineRunning)
+        assertSameSelection(service, before, id: fixture.aID)
+        service.pause()
+    }
+
+    func testUnexpectedNativePauseRecoversWithoutManualPlay() async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        let service = fixture.own(PlaybackService(library: fixture.library, downloads: fixture.downloads,
+            cloud: fixture.cloud, bookmarkURL: fixture.bookmark, activateSession: {},
+            preparePCM: { _, _, _, _ in throw ContinuousPCMDecoder.Failure.unsupportedPCM }))
+        service.speakerSound = false
+        service.isInteractingWithFeed = true
+        service.start(playlistIDs: [fixture.playlist], at: fixture.aID)
+        try await until { service.player.currentItem?.status == .readyToPlay && service.player.rate > 0 && service.clock.position > 0.1 }
+        let before = service.clock.position
+        // Simulate iOS silently pausing AVQueuePlayer while user intent remains playing.
+        service.player.pause()
+        XCTAssertEqual(service.player.rate, 0)
+        try await until { service.player.rate > 0 && service.clock.position > before + 0.15 }
+        XCTAssertTrue(service.wantsToPlay)
+        XCTAssertEqual(service.queue.currentID, fixture.aID)
+        service.pause()
+    }
+
     private func assertSameSelection(_ service: PlaybackService, _ before: ContinuousPCMRenderer.Snapshot, id: String,
                                      file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(service.queue.currentID, id, file: file, line: line)

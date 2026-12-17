@@ -15,6 +15,8 @@ public final class PersonalLibrary {
     private let defaults: UserDefaults
     public private(set) var history: [String]
     public private(set) var liked: [String]
+    public private(set) var hasHistory: Bool
+    public private(set) var hasLiked: Bool
     public private(set) var playlists: [PlaylistRecord]
     public private(set) var likedIDs: Set<String>
     public private(set) var bookmarkedIDs: Set<String>
@@ -26,8 +28,11 @@ public final class PersonalLibrary {
         let liked = defaults.stringArray(forKey: Key.liked) ?? []
         let playlists = defaults.data(forKey: Key.playlists)
             .flatMap { try? JSONDecoder().decode([PlaylistRecord].self, from: $0) } ?? []
-        history = defaults.stringArray(forKey: Key.history) ?? []
+        let initialHistory = defaults.stringArray(forKey: Key.history) ?? []
+        history = initialHistory
         self.liked = liked
+        hasHistory = !initialHistory.isEmpty
+        hasLiked = !liked.isEmpty
         self.playlists = playlists
         likedIDs = Set(liked)
         bookmarkedIDs = Set(playlists.lazy.flatMap(\.itemIDs))
@@ -81,6 +86,7 @@ public final class PersonalLibrary {
     public func recordPlayed(_ mediaID: String) {
         guard !mediaID.isEmpty, history.first != mediaID else { return }
         history = [mediaID] + Array(history.lazy.filter { $0 != mediaID }.prefix(499))
+        if !hasHistory { hasHistory = true }
         defaults.set(history, forKey: Key.history)
     }
 
@@ -91,6 +97,8 @@ public final class PersonalLibrary {
             likedIDs.insert(mediaID)
             liked.insert(mediaID, at: 0)
         }
+        let nonEmpty = !liked.isEmpty
+        if hasLiked != nonEmpty { hasLiked = nonEmpty }
         defaults.set(liked, forKey: Key.liked)
     }
 

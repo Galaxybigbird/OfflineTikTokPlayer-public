@@ -1,54 +1,102 @@
 import AVFoundation
 import MediaToolbox
 import AudioToolbox
+import os
 import PlayerCore
 
-/// Each tap owns a render-thread state. No application locks, I/O or allocation in process().
-final class SpeakerTapState {
-    var processor: SpeakerAudioProcessor?
-    var scratch: [Float] = []
-    var interleaved = false
+/// Each tap owns a render-thread state. No blocking locks, I/O or allocation in process().
+final class SpeakerTapState: @unchecked Sendable {
+    // Heap-allocate os_unfair_lock behind an immutable pointer so taking its address
+    // from CoreMedia and CoreAudio threads never triggers Swift exclusivity traps (`&var`)
+    // and keeps a fixed memory address as required by Darwin's os_unfair_lock contract.
+    private let lock: UnsafeMutablePointer<os_unfair_lock>
+    private var processor: SpeakerAudioProcessor?
+    private var channels = 0
+    private var interleaved = false
+    private let scratch: UnsafeMutablePointer<Float>
     private let normalizationGainDB: Double?
 
-    init(normalizationGainDB: Double? = nil) { self.normalizationGainDB = normalizationGainDB }
+    init(normalizationGainDB: Double? = nil) {
+        self.normalizationGainDB = normalizationGainDB
+        self.lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        self.lock.initialize(to: os_unfair_lock())
+        self.scratch = UnsafeMutablePointer<Float>.allocate(capacity: 8)
+        self.scratch.initialize(repeating: 0, count: 8)
+    }
+
+    deinit {
+        scratch.deinitialize(count: 8)
+        scratch.deallocate()
+        lock.deinitialize(count: 1)
+        lock.deallocate()
+    }
 
     func prepare(_ format: AudioStreamBasicDescription) {
         let count = Int(format.mChannelsPerFrame)
         let isFloat = format.mFormatFlags & kAudioFormatFlagIsFloat != 0
         let packed = format.mFormatFlags & kAudioFormatFlagIsPacked != 0
-        guard format.mFormatID == kAudioFormatLinearPCM, isFloat, packed,
-              format.mBitsPerChannel == 32, (1...8).contains(count) else {
-            processor = nil; scratch = []; return
+        let valid = format.mFormatID == kAudioFormatLinearPCM && isFloat && packed
+            && format.mBitsPerChannel == 32 && (1...8).contains(count)
+            && format.mSampleRate.isFinite && format.mSampleRate > 0
+        let nextProcessor: SpeakerAudioProcessor?
+        if valid {
+            let created = SpeakerAudioProcessor(sampleRate: format.mSampleRate, channels: count, enabled: true)
+            created.setNormalizationGainDB(normalizationGainDB)
+            nextProcessor = created
+        } else {
+            nextProcessor = nil
         }
-        interleaved = format.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0
-        scratch = Array(repeating: 0, count: count)
-        processor = SpeakerAudioProcessor(sampleRate: format.mSampleRate, channels: count, enabled: true)
-        processor?.setNormalizationGainDB(normalizationGainDB)
+        os_unfair_lock_lock(lock)
+        let previous = processor
+        interleaved = valid && (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0)
+        channels = valid ? count : 0
+        processor = nextProcessor
+        os_unfair_lock_unlock(lock)
+        _ = previous
     }
 
-    func process(_ buffers: UnsafeMutablePointer<AudioBufferList>, frames: Int) {
-        guard let processor, frames > 0 else { return }
+    func unprepare() {
+        os_unfair_lock_lock(lock)
+        let previous = processor
+        processor = nil
+        channels = 0
+        interleaved = false
+        os_unfair_lock_unlock(lock)
+        _ = previous
+    }
+
+    func process(_ buffers: UnsafeMutablePointer<AudioBufferList>, frames: Int, reset: Bool = false) {
+        guard frames > 0, os_unfair_lock_trylock(lock) else { return }
+        defer { os_unfair_lock_unlock(lock) }
+        guard let processor, channels > 0 else { return }
+        if reset { processor.reset() }
         let list = UnsafeMutableAudioBufferListPointer(buffers)
-        let channels = scratch.count
-        guard channels > 0, list.count == (interleaved ? 1 : channels) else { return }
+        let channelCount = channels
+        guard list.count == (interleaved ? 1 : channelCount) else { return }
         for buffer in list {
-            let samples = frames * (interleaved ? channels : 1)
+            let samples = frames * (interleaved ? channelCount : 1)
             guard buffer.mData != nil, Int(buffer.mDataByteSize) >= samples * MemoryLayout<Float>.size else { return }
         }
-        scratch.withUnsafeMutableBufferPointer { frame in
-            for index in 0..<frames {
-                for channel in 0..<channels {
-                    let buffer = list[interleaved ? 0 : channel].mData!.assumingMemoryBound(to: Float.self)
-                    frame[channel] = buffer[interleaved ? index * channels + channel : index]
-                }
-                processor.process(frame)
-                for channel in 0..<channels {
-                    let buffer = list[interleaved ? 0 : channel].mData!.assumingMemoryBound(to: Float.self)
-                    buffer[interleaved ? index * channels + channel : index] = frame[channel]
-                }
+        let frame = UnsafeMutableBufferPointer(start: scratch, count: channelCount)
+        for index in 0..<frames {
+            for channel in 0..<channelCount {
+                guard let raw = list[interleaved ? 0 : channel].mData else { return }
+                let buffer = raw.assumingMemoryBound(to: Float.self)
+                frame[channel] = buffer[interleaved ? index * channelCount + channel : index]
+            }
+            processor.process(frame)
+            for channel in 0..<channelCount {
+                guard let raw = list[interleaved ? 0 : channel].mData else { return }
+                let buffer = raw.assumingMemoryBound(to: Float.self)
+                buffer[interleaved ? index * channelCount + channel : index] = frame[channel]
             }
         }
     }
+}
+
+private final class SpeakerTapInitBox {
+    let state: SpeakerTapState
+    init(_ state: SpeakerTapState) { self.state = state }
 }
 
 enum SpeakerAudioMix {
@@ -60,29 +108,37 @@ enum SpeakerAudioMix {
         guard !tracks.isEmpty else { return nil }
         var parameters: [AVAudioMixInputParameters] = []
         for track in tracks {
-            let state = Unmanaged.passRetained(SpeakerTapState(normalizationGainDB: normalizationGainDB))
+            let box = SpeakerTapInitBox(SpeakerTapState(normalizationGainDB: normalizationGainDB))
             var callbacks = MTAudioProcessingTapCallbacks(
-                version: kMTAudioProcessingTapCallbacksVersion_0, clientInfo: state.toOpaque(),
-                init: { _, info, storage in storage.pointee = info },
-                finalize: { tap in Unmanaged<SpeakerTapState>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).release() },
+                version: kMTAudioProcessingTapCallbacksVersion_0,
+                clientInfo: Unmanaged.passUnretained(box).toOpaque(),
+                init: { _, info, storage in
+                    guard let info else { return }
+                    let initBox = Unmanaged<SpeakerTapInitBox>.fromOpaque(info).takeUnretainedValue()
+                    storage.pointee = Unmanaged.passRetained(initBox.state).toOpaque()
+                },
+                finalize: { tap in
+                    Unmanaged<SpeakerTapState>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).release()
+                },
                 prepare: { tap, _, format in
                     Unmanaged<SpeakerTapState>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue().prepare(format.pointee)
                 },
                 unprepare: { tap in
-                    let state = Unmanaged<SpeakerTapState>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
-                    state.processor = nil; state.scratch = []
+                    Unmanaged<SpeakerTapState>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue().unprepare()
                 },
                 process: { tap, frames, _, buffers, framesOut, flagsOut in
                     let status = MTAudioProcessingTapGetSourceAudio(tap, frames, buffers, flagsOut, nil, framesOut)
                     guard status == noErr else { framesOut.pointee = 0; return }
                     let state = Unmanaged<SpeakerTapState>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
-                    if flagsOut.pointee & kMTAudioProcessingTapFlag_StartOfStream != 0 { state.processor?.reset() }
-                    state.process(buffers, frames: framesOut.pointee)
+                    let shouldReset = (flagsOut.pointee & kMTAudioProcessingTapFlag_StartOfStream) != 0
+                    state.process(buffers, frames: framesOut.pointee, reset: shouldReset)
                 })
             var tap: MTAudioProcessingTap?
-            let status = MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks,
-                                                   kMTAudioProcessingTapCreationFlag_PostEffects, &tap)
-            guard status == noErr, let tap else { state.release(); return nil }
+            let status = withExtendedLifetime(box) {
+                MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks,
+                                           kMTAudioProcessingTapCreationFlag_PostEffects, &tap)
+            }
+            guard status == noErr, let tap else { return nil }
             let input = AVMutableAudioMixInputParameters(track: track)
             input.audioTapProcessor = tap
             parameters.append(input)
@@ -126,10 +182,22 @@ final class SpeakerAudioController {
         self.loadTracks = loadTracks
     }
 
+    func needsPreparation(for item: AVPlayerItem) -> Bool {
+        let id = ObjectIdentifier(item)
+        let useTap = enabled && !(loudness[id]?.item === item && loudness[id]?.mastered == true)
+        return useTap && item.audioMix == nil
+    }
+
     /// Configure before the item enters AVQueuePlayer, so play doesn't rebuild its audio path.
     func prepare(_ item: AVPlayerItem, within budget: Duration? = nil) async {
-        let id = ObjectIdentifier(item), token = UUID()
+        let id = ObjectIdentifier(item)
+        let gain = loudness[id]?.item === item ? loudness[id]?.gainDB : nil
         let useTap = enabled && !(loudness[id]?.item === item && loudness[id]?.mastered == true)
+        if let existing = entries[id], existing.item === item, existing.enabled == useTap,
+           existing.gainDB == gain, (!useTap || item.audioMix != nil) {
+            return
+        }
+        let token = UUID()
         entries[id]?.task?.cancel()
         entries[id] = Entry(item: item, enabled: useTap, token: token, task: nil, awaitingEnqueue: true)
         let loader = loadTracks
@@ -139,11 +207,12 @@ final class SpeakerAudioController {
             return
         }
         // A route or Original-sound change can happen while metadata is loading.
-        let gain = loudness[id]?.item === item ? loudness[id]?.gainDB : nil
+        let latestGain = loudness[id]?.item === item ? loudness[id]?.gainDB : nil
         let stillUsesTap = enabled && !(loudness[id]?.item === item && loudness[id]?.mastered == true)
-        item.audioMix = stillUsesTap ? tracks.flatMap { SpeakerAudioMix.make(tracks: $0, normalizationGainDB: gain) } : nil
+        let mix = stillUsesTap ? tracks.flatMap { SpeakerAudioMix.make(tracks: $0, normalizationGainDB: latestGain) } : nil
+        if mix != nil || item.audioMix != nil { item.audioMix = mix }
         entries[id] = Entry(item: item, enabled: stillUsesTap, token: token, task: nil, awaitingEnqueue: true,
-                            retryWhenReady: stillUsesTap && tracks == nil, gainDB: gain)
+                            retryWhenReady: stillUsesTap && tracks == nil, gainDB: latestGain)
     }
 
     func update(items: [AVPlayerItem], enabled: Bool) {
@@ -159,11 +228,11 @@ final class SpeakerAudioController {
             let useTap = enabled && !(loudness[id]?.item === item && loudness[id]?.mastered == true)
             entries[id]?.awaitingEnqueue = false
             if let entry = entries[id], entry.item === item, entry.enabled == useTap, entry.gainDB == gain,
-               !(entry.retryWhenReady && item.status == .readyToPlay) { continue }
+               !(entry.retryWhenReady && item.status == .readyToPlay && item.audioMix == nil) { continue }
             entries[id]?.task?.cancel()
             let token = UUID()
             if !useTap {
-                item.audioMix = nil
+                if item.audioMix != nil { item.audioMix = nil }
                 entries[id] = Entry(item: item, enabled: false, token: token, task: nil, gainDB: gain)
                 continue
             }
@@ -173,7 +242,8 @@ final class SpeakerAudioController {
                 let tracks = await PlaybackPreparation.value(within: budget) { await loader(item) }
                 guard let self, !Task.isCancelled,
                       self.entries[id]?.token == token else { return }
-                item.audioMix = tracks.flatMap { SpeakerAudioMix.make(tracks: $0, normalizationGainDB: gain) }
+                let mix = tracks.flatMap { SpeakerAudioMix.make(tracks: $0, normalizationGainDB: gain) }
+                if mix != nil || item.audioMix != nil { item.audioMix = mix }
             }
             entries[id] = Entry(item: item, enabled: true, token: token, task: task,
                                 retryWhenReady: item.status != .readyToPlay, gainDB: gain)

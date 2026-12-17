@@ -24,6 +24,15 @@ final class AppModel {
     var tab = AppTab.library
     var sheet: AppSheet?
     var alert: String?
+    var isClearDisplay = false
+
+    var isClearDisplayActive: Bool {
+        isClearDisplay && tab == .player && playback.current != nil
+    }
+
+    func setClearDisplay(_ enabled: Bool) {
+        isClearDisplay = enabled
+    }
 
     init() {
         let account = MicrosoftAccount()
@@ -33,10 +42,23 @@ final class AppModel {
         let library = LibraryRepository(cloud: cloud)
         self.account = account; self.cloud = cloud; self.network = network
         self.downloads = downloads; self.library = library
-        playback = PlaybackService(library: library, downloads: downloads, cloud: cloud)
+        playback = PlaybackService(library: library, downloads: downloads, cloud: cloud, defaultRepeatMode: .one)
         artwork = ArtworkStore(cloud: cloud)
         playback.requestPlayerUI = { [weak self] in self?.tab = .player }
         playback.didPlayMedia = { [weak self] id in self?.personal.recordPlayed(id) }
+        playback.onMemoryTrimRequested = { [weak self] in
+            guard let self else { return }
+            self.library.catalog.clearSearchIndex()
+            let artwork = self.artwork
+            let cloud = self.cloud
+            Task {
+                await artwork.clearMemoryCache()
+                await cloud.clearTransientCaches()
+            }
+        }
+        library.didUpdateCatalog = { [weak self] _ in
+            self?.playback.catalogDidUpdate()
+        }
         DownloadAppDelegate.attach(downloads)
         #if DEBUG && targetEnvironment(simulator)
         // A UI test imports its own short movie on the first of two real process launches.

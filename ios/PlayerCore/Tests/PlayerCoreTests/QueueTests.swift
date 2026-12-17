@@ -171,4 +171,23 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(queue.previewNext(), preview)
         XCTAssertEqual(queue.next(), preview)
     }
+
+    func testAppendNewEligibleAddsOnlyUnseenItemsWithoutInterruptingCurrentPlayback() {
+        var sequential = PlaybackQueue(ids: ["a", "b"])
+        XCTAssertEqual(sequential.currentID, "a")
+        XCTAssertEqual(sequential.appendNewEligible(["a", "b", "c", "d", "c", ""]), 2)
+        XCTAssertEqual(sequential.currentID, "a")
+        XCTAssertEqual(sequential.next(), "b")
+        XCTAssertEqual(sequential.next(), "c")
+        XCTAssertEqual(sequential.next(), "d")
+        XCTAssertNil(sequential.next())
+
+        var shuffled = PlaybackQueue(ids: ["a", "b", "c"], startAt: "b", shuffle: true, seed: 7)
+        XCTAssertEqual(shuffled.appendNewEligible(["a", "d", "e"]), 2)
+        XCTAssertEqual(shuffled.currentID, "b")
+        var rest: [String] = []
+        while let next = shuffled.next() { rest.append(next) }
+        XCTAssertEqual(Set(rest), ["a", "c", "d", "e"])
+        XCTAssertEqual(rest.count, 4)
+    }
 }

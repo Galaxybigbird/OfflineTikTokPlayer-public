@@ -533,14 +533,16 @@ final class ContinuousPictureInPicture: NSObject {
         guard item.videoComposition == nil, let asset = item.asset as? AVURLAsset,
               asset.url.isFileURL || asset.url.scheme == "https" else { return nil }
         let tracks = try await asset.loadTracks(withMediaType: .video)
-        guard tracks.count == 1, let track = tracks.first, try await track.load(.isEnabled) else {
+        guard tracks.count == 1, let track = tracks.first else {
             return nil
         }
-        let natural = try await track.load(.naturalSize), transform = try await track.load(.preferredTransform)
-        let descriptions = try await track.load(.formatDescriptions)
-        let duration = try await asset.load(.duration), range = try await track.load(.timeRange)
-        let segments = try await track.load(.segments)
-        let minimumFrameDuration = try await track.load(.minFrameDuration)
+        async let durationLoad = asset.load(.duration)
+        async let geometryLoad = track.load(.isEnabled, .naturalSize, .preferredTransform, .formatDescriptions)
+        async let timingLoad = track.load(.timeRange, .segments, .minFrameDuration, .nominalFrameRate)
+        let (isEnabled, natural, transform, descriptions) = try await geometryLoad
+        guard isEnabled else { return nil }
+        let (range, segments, minimumFrameDuration, fps) = try await timingLoad
+        let duration = try await durationLoad
         try Task.checkCancellation()
         guard duration.isNumeric, CMTimeCompare(duration, .zero) > 0, range.start.isNumeric,
               range.duration.isNumeric, CMTimeCompare(range.start, .zero) == 0,
@@ -567,8 +569,6 @@ final class ContinuousPictureInPicture: NSObject {
                 preferredTransform: transform, formatDescriptions: descriptions) else {
             return nil
         }
-        let fps = try await track.load(.nominalFrameRate)
-        try Task.checkCancellation()
         return VideoResourcePreparation(item: item, asset: asset, nativeGeometry: geometry, frameRate: fps)
     }
     #if DEBUG
@@ -1637,8 +1637,10 @@ final class ContinuousPictureInPicture: NSObject {
             displayLink = link
             return
         }
-        // Display links stop while background PiP is active. Keep its pulls at
-        // the same source cadence using a single main-runloop timer.
+        // Display links stop while background PiP is active. Never start a
+        // background GPU pull timer unless Picture in Picture is actually active,
+        // or iOS terminates the process with gpus_ReturnNotPermittedKillClient.
+        guard controller?.isPictureInPictureActive == true else { return }
         let timer = Timer(timeInterval: 1.0 / Double(rate), repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.renderFrame(targetHostTime: CACurrentMediaTime()) }
         }
@@ -2071,8 +2073,11 @@ final class ContinuousPictureInPicture: NSObject {
         // Present a decoded frame that is already due on the sound clock (or when
         // backpressured). With DisplayImmediately the renderer replaces pending stale
         // pictures. A future sample keeps its original PTS and waits for its deadline.
-        if playing, (lead <= 0 || !readyForMore), let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) {
-            let dictionary = Unmanaged<CFMutableDictionary>.fromOpaque(CFArrayGetValueAtIndex(attachments, 0)).takeUnretainedValue()
+        if playing, (lead <= 0 || !readyForMore),
+           let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0,
+           let raw = CFArrayGetValueAtIndex(attachments, 0) {
+            let dictionary = Unmanaged<CFMutableDictionary>.fromOpaque(raw).takeUnretainedValue()
             CFDictionarySetValue(dictionary, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
                                  Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
         }
@@ -2130,6 +2135,13 @@ final class ContinuousPictureInPicture: NSObject {
 
     private func reportState() {
         guard !invalidated, let controller else { return }
+        if UIApplication.shared.applicationState == .background {
+            if controller.isPictureInPictureActive {
+                if frameFeedEnabled && playbackState.read().isPlaying { startFrameTimer() }
+            } else {
+                stopFrameTimer()
+            }
+        }
         onStateChanged?(controller.isPictureInPictureActive, controller.isPictureInPicturePossible,
                         controller.isPictureInPictureSuspended)
     }

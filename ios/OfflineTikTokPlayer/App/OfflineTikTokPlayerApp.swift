@@ -12,8 +12,13 @@ struct OfflineTikTokPlayerApp: App {
             RootView().environment(model).preferredColorScheme(.dark)
                 .tint(.cyan)
                 .task(id: scenePhase == .active && model.network.isConnected) {
-                    guard scenePhase == .active, model.network.isConnected, model.account.hasSavedConnection else { return }
-                    await model.library.refresh(silently: true)
+                    guard scenePhase == .active, model.network.isConnected else { return }
+                    while !Task.isCancelled {
+                        if model.account.hasSavedConnection {
+                            await model.library.refresh(silently: true)
+                        }
+                        do { try await Task.sleep(for: .seconds(180)) } catch { return }
+                    }
                 }
                 .onOpenURL { url in _ = MSALPublicClientApplication.handleMSALResponse(url, sourceApplication: nil) }
                 .onChange(of: scenePhase) { _, phase in
@@ -30,13 +35,29 @@ final class DownloadAppDelegate: NSObject, UIApplicationDelegate {
 
     static func attach(_ manager: OfflineDownloads) {
         downloads = manager
-        if let pendingCompletion { manager.backgroundCompletion = pendingCompletion; self.pendingCompletion = nil }
+        if let pendingCompletion {
+            let pending = pendingCompletion
+            self.pendingCompletion = nil
+            chainCompletion(pending, onto: manager)
+        }
     }
 
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
         guard identifier == OfflineDownloads.sessionIdentifier else { completionHandler(); return }
-        if let manager = Self.downloads { manager.backgroundCompletion = completionHandler }
-        else { Self.pendingCompletion = completionHandler }
+        if let manager = Self.downloads { Self.chainCompletion(completionHandler, onto: manager) }
+        else if let existing = Self.pendingCompletion {
+            Self.pendingCompletion = { existing(); completionHandler() }
+        } else {
+            Self.pendingCompletion = completionHandler
+        }
+    }
+
+    private static func chainCompletion(_ next: @escaping () -> Void, onto manager: OfflineDownloads) {
+        if let existing = manager.backgroundCompletion {
+            manager.backgroundCompletion = { existing(); next() }
+        } else {
+            manager.backgroundCompletion = next
+        }
     }
 }

@@ -20,15 +20,24 @@ enum AppFiles {
     }
 
     static func save<T: Encodable>(_ value: T, to url: URL) throws {
-        try JSONEncoder().encode(value).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try autoreleasepool {
+            try JSONEncoder().encode(value).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
     }
 
     static func hash(_ url: URL) throws -> (size: Int64, sha256: String) {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hash = SHA256(); var size: Int64 = 0
-        while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty {
-            hash.update(data: data); size += Int64(data.count)
+        while true {
+            try Task.checkCancellation()
+            let count: Int = try autoreleasepool {
+                guard let data = try handle.read(upToCount: 1_048_576), !data.isEmpty else { return 0 }
+                hash.update(data: data)
+                return data.count
+            }
+            if count == 0 { break }
+            size += Int64(count)
         }
         return (size, hash.finalize().map { String(format: "%02x", $0) }.joined())
     }

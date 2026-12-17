@@ -75,6 +75,7 @@ final class ContinuousAudioPlayer {
     private var preparing: [String: PreparationJob] = [:]
     private var reservedSlots = Set<Int>()
     private var reservedTokens = Set<Int>()
+    private var orphanedSlots: [(slot: Int, token: Int)] = []
     private var nextToken = 1
     private var window = Set<String>()
     private var successors: [Int: Int] = [:]
@@ -197,12 +198,23 @@ final class ContinuousAudioPlayer {
 
     private func evictUnused() {
         let active = renderer.snapshot.token
+        orphanedSlots.removeAll { orphan in
+            guard orphan.token != active else { return false }
+            if renderer.retireSource(at: orphan.slot) {
+                successors[orphan.token] = nil; failedTokens.remove(orphan.token)
+                return true
+            }
+            return false
+        }
         for entry in Array(entries.values) where (!window.contains(entry.id) || failedTokens.contains(entry.token)) && entry.token != active {
             if renderer.retireSource(at: entry.slot) {
                 entries[entry.id] = nil; successors[entry.token] = nil; failedTokens.remove(entry.token)
             }
         }
-        decoder.retain(tokens: Set(entries.values.map(\.token)).union(reservedTokens))
+        let retained = Set(entries.values.map(\.token))
+            .union(reservedTokens)
+            .union(orphanedSlots.map(\.token))
+        decoder.retain(tokens: retained)
     }
 
     func prepare(id: String, url: URL, currentPriority: Bool = false) async throws -> Entry {
@@ -226,7 +238,9 @@ final class ContinuousAudioPlayer {
                 return try await waitForPreparation(subscription)
             }
             evictUnused()
-            let used = Set(entries.values.map(\.slot)).union(reservedSlots)
+            let used = Set(entries.values.map(\.slot))
+                .union(reservedSlots)
+                .union(orphanedSlots.map(\.slot))
             available = (0..<3).first(where: { !used.contains($0) })
             if available == nil, currentPriority {
                 let active = renderer.snapshot.token
@@ -327,6 +341,13 @@ final class ContinuousAudioPlayer {
             } else {
                 renderer.setNormalizationGainDB(job.normalizationGainDB, for: entry.token, mastered: job.mastered)
             }
+            if let previous = entries[id], previous.slot != entry.slot {
+                if previous.token == renderer.snapshot.token || !renderer.retireSource(at: previous.slot) {
+                    orphanedSlots.append((previous.slot, previous.token))
+                } else {
+                    successors[previous.token] = nil; failedTokens.remove(previous.token)
+                }
+            }
             entries[id] = entry
             evictUnused()
         case .failure:
@@ -355,7 +376,7 @@ final class ContinuousAudioPlayer {
         renderer.setSuccessor(token: next, for: source.token)
         successors[source.token] = next
     }
-    func setPlaying(_ playing: Bool) throws {
+    func setPlaying(_ playing: Bool, forceRestart: Bool = false) throws {
         // An engine that iOS stopped during interruption/configuration must be
         // started again only after the service has reactivated its session.
         let owner = graph
@@ -369,8 +390,26 @@ final class ContinuousAudioPlayer {
                 debugPlaybackBoundary?(.playingRunning)
                 #endif
                 guard ownsPlaybackControl(control, graph: owner) else { return }
-                guard owner.beginPlayingInterval(restarting: !running) else { throw PlaybackControlError.renderClockExhausted }
-                if !running {
+                let mustStart = !running || forceRestart
+                guard owner.beginPlayingInterval(restarting: mustStart) else { throw PlaybackControlError.renderClockExhausted }
+                if mustStart {
+                    if running {
+                        // A wedged HAL or stale route can leave isRunning == true
+                        // while render callbacks stop firing. Tear down and restart
+                        // AUHAL without losing the prepared PCM sources or cursor.
+                        owner.engine.stop()
+                        guard ownsPlaybackControl(control, graph: owner) else { return }
+                    }
+                    if !owner.engine.isInManualRenderingMode {
+                        // Calling prepare()/start() while CoreAudio's output bus has
+                        // a 0 Hz / 0-channel transitioning format throws an uncatchable
+                        // ObjC NSException. Surface a recoverable error so retryAudioOutputIfNeeded retries.
+                        let outputFormat = owner.engine.outputNode.outputFormat(forBus: 0)
+                        guard outputFormat.sampleRate.isFinite, outputFormat.sampleRate > 0,
+                              outputFormat.channelCount > 0 else {
+                            throw PlaybackControlError.outputFormatUnavailable
+                        }
+                    }
                     owner.engine.prepare()
                     #if DEBUG
                     debugPlaybackBoundary?(.playingPrepared)
@@ -403,7 +442,7 @@ final class ContinuousAudioPlayer {
     private func ownsPlaybackControl(_ control: UInt64, graph owner: ContinuousAudioGraph) -> Bool {
         playbackControlTicket == control && graph === owner
     }
-    enum PlaybackControlError: Error { case authorityExhausted, renderClockExhausted }
+    enum PlaybackControlError: Error { case authorityExhausted, renderClockExhausted, outputFormatUnavailable }
     #if DEBUG
     enum DebugPlaybackBoundary { case playingRunning, playingPrepared, playingStarted, pausedRunning, paused, rebuildStopped, rebuildCreated }
     var debugPlaybackBoundary: ((DebugPlaybackBoundary) -> Void)?

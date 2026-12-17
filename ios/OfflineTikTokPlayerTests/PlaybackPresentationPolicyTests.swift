@@ -126,4 +126,40 @@ final class PlaybackPresentationPolicyTests: XCTestCase {
         XCTAssertFalse(policy.applicationDidBecomeActive().restoreInlineVideo)
         XCTAssertEqual(policy.presentation, .pictureInPicture)
     }
+
+    func testBackgroundVideoWindowExpiryStopsBackgroundVideoWithoutAffectingActivePiP() {
+        var withoutPiP = PlaybackPresentationPolicy()
+        _ = withoutPiP.applicationDidEnterBackground()
+        XCTAssertTrue(withoutPiP.allowsVideoRendering)
+        _ = withoutPiP.backgroundVideoWindowExpired()
+        XCTAssertFalse(withoutPiP.allowsVideoRendering)
+        XCTAssertEqual(withoutPiP.presentation, .audioOnly)
+        XCTAssertTrue(withoutPiP.applicationDidBecomeActive().restoreInlineVideo)
+        XCTAssertTrue(withoutPiP.allowsVideoRendering)
+
+        var withPiP = PlaybackPresentationPolicy()
+        _ = withPiP.applicationDidEnterBackground()
+        _ = withPiP.pictureInPictureChanged(active: true, possible: true, suspended: false)
+        _ = withPiP.backgroundVideoWindowExpired()
+        XCTAssertTrue(withPiP.allowsVideoRendering)
+        XCTAssertEqual(withPiP.presentation, .pictureInPicture)
+    }
+
+    func testHidingPlayerSurfaceSuspendsInlineVideoWithoutTouchingAudioOnlyOrPiP() {
+        var inline = PlaybackPresentationPolicy()
+        XCTAssertTrue(inline.allowsVideoRendering)
+        XCTAssertFalse(inline.setPlayerSurfaceVisible(false).restoreInlineVideo)
+        XCTAssertFalse(inline.audioOnly)
+        XCTAssertFalse(inline.allowsVideoRendering)
+        XCTAssertEqual(inline.presentation, .audioOnly)
+        XCTAssertTrue(inline.setPlayerSurfaceVisible(true).restoreInlineVideo)
+        XCTAssertTrue(inline.allowsVideoRendering)
+        XCTAssertEqual(inline.presentation, .inlineVideo)
+
+        var pip = PlaybackPresentationPolicy()
+        _ = pip.pictureInPictureChanged(active: true, possible: true, suspended: false)
+        _ = pip.setPlayerSurfaceVisible(false)
+        XCTAssertTrue(pip.allowsVideoRendering)
+        XCTAssertEqual(pip.presentation, .pictureInPicture)
+    }
 }

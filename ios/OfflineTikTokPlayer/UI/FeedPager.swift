@@ -6,23 +6,26 @@ import PlayerCore
 /// The landed visit and its bounded window move together, before another drag.
 struct FeedPager<Content: View>: UIViewControllerRepresentable {
     let window: PlaybackPageWindow
+    let forwardEnvironment: Bool
     let didSettle: (PlaybackPageWindow, String?) -> PlaybackPageWindow
     let interactionChanged: (Bool) -> Void
     @ViewBuilder let content: (PlaybackPage) -> Content
 
-    init(window: PlaybackPageWindow, didSettle: @escaping (PlaybackPageWindow, String?) -> PlaybackPageWindow,
+    init(window: PlaybackPageWindow, forwardEnvironment: Bool = true,
+         didSettle: @escaping (PlaybackPageWindow, String?) -> PlaybackPageWindow,
          interactionChanged: @escaping (Bool) -> Void, @ViewBuilder content: @escaping (PlaybackPage) -> Content) {
-        self.window = window; self.didSettle = didSettle
+        self.window = window; self.forwardEnvironment = forwardEnvironment
+        self.didSettle = didSettle
         self.interactionChanged = interactionChanged; self.content = content
     }
 
     func makeUIViewController(context: Context) -> FeedPagingController<Content> {
-        FeedPagingController(window: window, environment: context.environment,
+        FeedPagingController(window: window, environment: forwardEnvironment ? context.environment : nil,
             didSettle: didSettle, interactionChanged: interactionChanged, content: content)
     }
 
     func updateUIViewController(_ controller: FeedPagingController<Content>, context: Context) {
-        controller.update(window: window, environment: context.environment,
+        controller.update(window: window, environment: forwardEnvironment ? context.environment : nil,
             didSettle: didSettle, interactionChanged: interactionChanged, content: content)
     }
 
@@ -38,7 +41,7 @@ final class FeedPagingController<Content: View>: UIViewController, UIScrollViewD
     private var contacting = false
     private var window: PlaybackPageWindow
     private var latestWindow: PlaybackPageWindow
-    private var environment: EnvironmentValues
+    private var environment: EnvironmentValues?
     private var didSettle: (PlaybackPageWindow, String?) -> PlaybackPageWindow
     private var interactionChanged: (Bool) -> Void
     private var content: (PlaybackPage) -> Content
@@ -48,7 +51,7 @@ final class FeedPagingController<Content: View>: UIViewController, UIScrollViewD
     private var settling = false
     private var viewport = CGSize.zero
 
-    init(window: PlaybackPageWindow, environment: EnvironmentValues,
+    init(window: PlaybackPageWindow, environment: EnvironmentValues?,
          didSettle: @escaping (PlaybackPageWindow, String?) -> PlaybackPageWindow,
          interactionChanged: @escaping (Bool) -> Void, content: @escaping (PlaybackPage) -> Content) {
         self.window = window; latestWindow = window; self.environment = environment
@@ -89,13 +92,14 @@ final class FeedPagingController<Content: View>: UIViewController, UIScrollViewD
         resetInteraction()
     }
 
-    func update(window updated: PlaybackPageWindow, environment: EnvironmentValues,
+    func update(window updated: PlaybackPageWindow, environment: EnvironmentValues?,
                 didSettle: @escaping (PlaybackPageWindow, String?) -> PlaybackPageWindow,
                 interactionChanged: @escaping (Bool) -> Void, content: @escaping (PlaybackPage) -> Content) {
+        let sameWindow = updated == window
         latestWindow = updated; self.environment = environment
         self.didSettle = didSettle; self.interactionChanged = interactionChanged; self.content = content
         guard isViewLoaded else { window = updated; return }
-        if dragWindow != nil || settling {
+        if dragWindow != nil || settling || (sameWindow && viewport == view.bounds.size && !hosts.isEmpty) {
             // Keep membership/geometry stable, but update the owner and environment.
             refreshRoots()
         } else { apply(updated) }
@@ -198,13 +202,27 @@ final class FeedPagingController<Content: View>: UIViewController, UIScrollViewD
         interactionChanged(false)
     }
 
-    private func resetInteraction() {
+    private func resetInteraction(deferCallback: Bool = false) {
         let wasInteracting = dragWindow != nil
         interactionSerial &+= 1; dragWindow = nil; contacting = false
-        if wasInteracting { interactionChanged(false) }
+        if wasInteracting {
+            let callback = interactionChanged
+            if deferCallback {
+                DispatchQueue.main.async { callback(false) }
+            } else {
+                callback(false)
+            }
+        }
     }
 
-    func stop() { scroll.delegate = nil; contact.contactChanged = nil; resetInteraction() }
+    func stop() {
+        scroll.delegate = nil; contact.contactChanged = nil
+        for host in hosts.values {
+            host.willMove(toParent: nil); host.view.removeFromSuperview(); host.removeFromParent()
+        }
+        hosts.removeAll()
+        resetInteraction(deferCallback: true)
+    }
 }
 
 /// Observes finger contact before the pan threshold without recognizing or
@@ -234,6 +252,12 @@ final class FeedContactObserver: UIGestureRecognizer {
 
 private struct FeedHostedPage<Content: View>: View {
     let content: Content
-    let environment: EnvironmentValues
-    var body: some View { content.environment(\.self, environment) }
+    let environment: EnvironmentValues?
+    var body: some View {
+        if let environment {
+            content.environment(\.self, environment)
+        } else {
+            content
+        }
+    }
 }

@@ -11,17 +11,55 @@ actor OneDriveClient {
             statusCode == 404 ? "This file is no longer available in OneDrive." : "OneDrive request failed (\(statusCode))."
         }
     }
+    struct CatalogSyncStamp: Codable, Equatable, Sendable {
+        let libraryID: String
+        let catalogETag: String?
+        let qualityETag: String?
+    }
+
+    enum CatalogSyncResult: Sendable {
+        case unchanged
+        case updated(LibraryCatalog, stamp: CatalogSyncStamp?)
+    }
+
     private let account: MicrosoftAccount
     private let session: URLSession
-    private let cache = AssetURLCache()
-    init(account: MicrosoftAccount, session: URLSession = .shared) { self.account = account; self.session = session }
+    private let cache = AssetURLCache(ttl: 180)
+
+    private static func makeDefaultSession() -> URLSession {
+        let configuration = URLSessionConfiguration.default
+        configuration.httpMaximumConnectionsPerHost = 6
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 60
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: configuration)
+    }
+
+    private nonisolated static func withReleasePool<T>(_ body: () throws -> T) rethrows -> T {
+        #if canImport(ObjectiveC)
+        return try autoreleasepool(invoking: body)
+        #else
+        return try body()
+        #endif
+    }
+
+    init(account: MicrosoftAccount, session: URLSession? = nil) {
+        self.account = account
+        self.session = session ?? Self.makeDefaultSession()
+    }
 
     private func graph(_ path: String, query: [URLQueryItem] = [], method: String = "GET", body: Data? = nil,
                        forceTokenRefresh: Bool = false) async throws -> Data {
-        var components = URLComponents(string: "https://graph.microsoft.com/v1.0" + path)!
+        guard var components = URLComponents(string: "https://graph.microsoft.com/v1.0" + path) else {
+            throw AppError.message("Invalid OneDrive request URL.")
+        }
         components.queryItems = query.isEmpty ? nil : query
+        guard let requestURL = components.url else {
+            throw AppError.message("Invalid OneDrive request URL.")
+        }
         for attempt in 0..<3 {
-            var request = URLRequest(url: components.url!)
+            var request = URLRequest(url: requestURL)
             request.timeoutInterval = 15
             if forceTokenRefresh { request.cachePolicy = .reloadIgnoringLocalCacheData }
             request.httpMethod = method; request.httpBody = body
@@ -51,6 +89,14 @@ actor OneDriveClient {
         return value
     }
 
+    func clearURLCache() async {
+        await cache.clear()
+    }
+
+    func clearTransientCaches() {
+        qualityIndex = nil
+    }
+
     func downloadURL(_ asset: AssetReference, forceRefresh: Bool = false) async throws -> URL {
         try await cache.resolve(asset, forceRefresh: forceRefresh) { [self] ref in
             let path = try "/drives/" + segment(ref.driveID) + "/items/" + segment(ref.itemID)
@@ -64,37 +110,84 @@ actor OneDriveClient {
     }
 
     func catalog() async throws -> LibraryCatalog {
+        switch try await catalogUpdate(existing: nil, stamp: nil) {
+        case .updated(let catalog, _): return catalog
+        case .unchanged: throw AppError.message("The catalog download was interrupted. Try Refresh again.")
+        }
+    }
+
+    func catalogUpdate(existing: LibraryCatalog?, stamp: CatalogSyncStamp?) async throws -> CatalogSyncResult {
         let children = try JSONDecoder().decode(Children.self, from: await graph("/me/drive/special/approot/children"))
         guard let item = children.value.first(where: { $0.name == "catalog.json" }), let url = item.downloadURL, url.scheme == "https" else {
             throw AppError.message("Upload your selected playlist from the Windows helper first.")
         }
-        let (data, response) = try await session.data(from: url)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw AppError.message("The catalog download was interrupted. Try Refresh again.") }
-        let catalog = try LibraryCatalog.decode(data)
+        let quality = children.value.first(where: { $0.name == "stream-quality-v1.json" })
+        let catalogMatchesStamp = existing != nil && item.eTag != nil
+            && stamp?.libraryID == existing?.libraryID && stamp?.catalogETag == item.eTag
+        let qualityMatchesStamp: Bool
+        if let quality {
+            qualityMatchesStamp = quality.eTag != nil && stamp?.qualityETag == quality.eTag
+        } else {
+            qualityMatchesStamp = stamp?.qualityETag == nil
+        }
+        if catalogMatchesStamp && qualityMatchesStamp {
+            return .unchanged
+        }
+
+        let baseCatalog: LibraryCatalog
+        if catalogMatchesStamp, let existing {
+            baseCatalog = existing.withoutLocalItemsOrStreamEnhancements()
+        } else {
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                throw AppError.message("The catalog download was interrupted. Try Refresh again.")
+            }
+            baseCatalog = try Self.withReleasePool { try LibraryCatalog.decode(data) }
+        }
+
         // The quality worker never rewrites the importer's catalog. A stale,
         // unavailable or mismatched index must leave the original library usable.
-        let quality = children.value.first(where: { $0.name == "stream-quality-v1.json" })
-        return await withStreamQuality(catalog, item: quality)
+        let (merged, appliedQualityETag) = await withStreamQuality(baseCatalog, item: quality, existing: existing)
+        let nextStamp = item.eTag.map {
+            CatalogSyncStamp(libraryID: merged.libraryID, catalogETag: $0, qualityETag: appliedQualityETag)
+        }
+        return .updated(merged, stamp: nextStamp)
     }
 
-    private func withStreamQuality(_ catalog: LibraryCatalog, item: DriveItem?) async -> LibraryCatalog {
+    private func withStreamQuality(_ catalog: LibraryCatalog, item: DriveItem?,
+                                   existing: LibraryCatalog?) async -> (LibraryCatalog, String?) {
         guard let item, let url = item.downloadURL, url.scheme == "https",
-              let size = item.size, (1...10 * 1024 * 1024).contains(size) else { return catalog }
+              let size = item.size, (1...10 * 1024 * 1024).contains(size) else {
+            return (catalog, nil)
+        }
         if let cached = qualityIndex, let etag = item.eTag, cached.etag == etag,
            cached.itemID == item.id, cached.libraryID == catalog.libraryID {
-            return (try? cached.index.applying(to: catalog)) ?? catalog
+            let merged = (try? cached.index.applying(to: catalog)) ?? catalog
+            return (merged, etag)
         }
-        let fallback = qualityIndex.flatMap { cached in
-            cached.itemID == item.id && cached.libraryID == catalog.libraryID ? (try? cached.index.applying(to: catalog)) : nil
-        } ?? catalog
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+        // Only build the fallback catalog if fetching/decoding the new quality index fails,
+        // avoiding holding four simultaneous 4,500-item catalogs in RAM during sync.
+        func fallbackCatalog() -> LibraryCatalog {
+            qualityIndex.flatMap { cached in
+                cached.itemID == item.id && cached.libraryID == catalog.libraryID ? (try? cached.index.applying(to: catalog)) : nil
+            } ?? existing.map { catalog.preservingStreamEnhancements(from: $0) } ?? catalog
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         guard let (data, response) = try? await session.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200, data.count == size,
-              let index = try? JSONDecoder().decode(StreamQualityIndex.self, from: data),
-              let merged = try? index.applying(to: catalog) else { return fallback }
+              (response as? HTTPURLResponse)?.statusCode == 200, data.count == size else {
+            return (fallbackCatalog(), nil)
+        }
+        // Decode the replacement index without retaining a stale copy on the happy path.
+        let decoded = Self.withReleasePool { try? JSONDecoder().decode(StreamQualityIndex.self, from: data) }
+        guard let index = decoded, let merged = try? index.applying(to: catalog) else {
+            return (fallbackCatalog(), nil)
+        }
+        qualityIndex = nil
         if let etag = item.eTag { qualityIndex = (item.id, catalog.libraryID, etag, index) }
-        return merged
+        return (merged, item.eTag)
     }
 
     /// Ask the PC that owns the TikTok session; never move that session to the phone.

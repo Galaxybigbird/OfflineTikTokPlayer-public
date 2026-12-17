@@ -69,6 +69,76 @@ final class PlayerShellTests: XCTestCase {
         XCTAssertTrue(saved.waitForExistence(timeout: 10), "The offline copy must outlive the playback session.")
     }
 
+    @MainActor
+    func testClearDisplayHidesOverlayAndTabBarAndExitsCleanly() async throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let id = UUID().uuidString
+        let title = "Session test " + id
+        app.launchEnvironment["SESSION_TEST_MOVIE_ID"] = id
+        let movie = try await sessionMovie(title: title)
+        app.launchEnvironment["SESSION_TEST_MOVIE_DATA"] = movie.base64EncodedString()
+        app.launch()
+
+        app.buttons["tab.player"].tap()
+        app.buttons["tab.downloads"].tap()
+        let saved = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
+        XCTAssertTrue(saved.waitForExistence(timeout: 15))
+        saved.tap()
+
+        let clearButton = app.buttons["player.clearDisplay"]
+        let exitButton = app.buttons["player.exitClearDisplay"]
+        let slider = app.sliders["Playback position"]
+        let libraryTab = app.buttons["tab.library"]
+        let loopOneButton = app.buttons["Loop one"]
+        XCTAssertTrue(clearButton.waitForExistence(timeout: 10))
+        XCTAssertTrue(slider.exists)
+        XCTAssertTrue(libraryTab.exists)
+        XCTAssertTrue(loopOneButton.waitForExistence(timeout: 5), "Playback must default to Loop one unless switched off")
+
+        // 1-tap switches Loop one off; cycling twice returns to Loop one.
+        loopOneButton.tap()
+        XCTAssertTrue(app.buttons["Loop off"].waitForExistence(timeout: 5), "One tap from default Loop one must switch looping off")
+        app.buttons["Loop off"].tap()
+        XCTAssertTrue(app.buttons["Loop all"].waitForExistence(timeout: 5))
+        app.buttons["Loop all"].tap()
+        XCTAssertTrue(loopOneButton.waitForExistence(timeout: 5))
+
+        // 1-tap top bar entry into Clear display hides overlay controls and bottom tab bar.
+        clearButton.tap()
+        XCTAssertTrue(exitButton.waitForExistence(timeout: 5), "Exit clear display button must appear")
+        let overlayHidden = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: slider)
+        let tabBarHidden = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: libraryTab)
+        XCTAssertEqual(XCTWaiter.wait(for: [overlayHidden, tabBarHidden], timeout: 5), .completed,
+                       "Clear display must hide both player overlays and the bottom tab bar")
+
+        // 1-tap Exit button restores overlays and the bottom tab bar.
+        exitButton.tap()
+        XCTAssertTrue(slider.waitForExistence(timeout: 5), "Exiting clear display must restore playback controls")
+        XCTAssertTrue(libraryTab.waitForExistence(timeout: 5), "Exiting clear display must restore the tab bar")
+        XCTAssertTrue(clearButton.waitForExistence(timeout: 5))
+
+        // TikTok-style long press on the video opens the action menu with Clear display.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)).press(forDuration: 0.7)
+        XCTAssertTrue(app.buttons["Picture in Picture"].waitForExistence(timeout: 5),
+                      "Long-pressing the video must open the video options sheet")
+        let sheetClear = app.sheets.buttons["Clear display"].firstMatch
+        if sheetClear.exists {
+            sheetClear.tap()
+        } else {
+            let dialogClear = app.buttons.matching(
+                NSPredicate(format: "label == 'Clear display' AND identifier != 'player.clearDisplay'")
+            ).firstMatch
+            XCTAssertTrue(dialogClear.waitForExistence(timeout: 3), "Long-press menu must include Clear display")
+            dialogClear.tap()
+        }
+        XCTAssertTrue(exitButton.waitForExistence(timeout: 5), "Selecting Clear display from the long-press menu must enter clear display")
+        let tabBarHiddenAgain = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: libraryTab)
+        XCTAssertEqual(XCTWaiter.wait(for: [tabBarHiddenAgain], timeout: 5), .completed)
+        exitButton.tap()
+        XCTAssertTrue(libraryTab.waitForExistence(timeout: 5))
+    }
+
     private func playbackSeconds(_ label: String) -> Int? {
         let parts = label.split(separator: ":")
         guard parts.count == 2, let minutes = Int(parts[0]), let seconds = Int(parts[1]),
