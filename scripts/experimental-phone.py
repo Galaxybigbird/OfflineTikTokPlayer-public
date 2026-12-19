@@ -11,10 +11,10 @@ import subprocess
 import sys
 import tempfile
 SOURCE_BASE = "afad5c9e6fbb25d7cbd53d58033da912ea096ddc"
-SOURCE = "bf1206acba00ba01ac88a581687d70d38a76bc07"
-APP_TREE = "a069f066ad18550f3b625afeafe62c973624bff4"
+SOURCE = "b7ef8b250b8636e2a74b7f8110a4d131198b90d4"
+APP_TREE = "d9b288b51ec5b66f2d68ba4f53d47d9ee5d60a97"
 BASE_APP_TREE = "a0e4b4878818255cfed9a47eb1069132348d544e"
-CORE_TREE = "653cb6cf3a0135cf3793801bc3880d8fc2456261"
+CORE_TREE = "3a7ae69cbc2f0b1d903ad76a0299a2aa4a20619c"
 SIGNER_SHA = "ead74c3e3ca0938bdff58d4f09448ece01ac790388fda946bdc2e986f33d2e14"
 SOURCE_CHANGES = (
     '.github/workflows/loop-picture-recovery.yml',
@@ -31,9 +31,11 @@ SOURCE_CHANGES = (
     'ios/OfflineTikTokPlayer/Services/ArtworkStore.swift',
     'ios/OfflineTikTokPlayer/Services/LibraryRepository.swift',
     'ios/OfflineTikTokPlayer/Services/MicrosoftAccount.swift',
+    'ios/OfflineTikTokPlayer/Services/NetworkStatus.swift',
     'ios/OfflineTikTokPlayer/Services/OfflineDownloads.swift',
     'ios/OfflineTikTokPlayer/Services/OneDriveClient.swift',
     'ios/OfflineTikTokPlayer/Support/AppFiles.swift',
+    'ios/OfflineTikTokPlayer/UI/FeedPager.swift',
     'ios/OfflineTikTokPlayer/UI/FeedView.swift',
     'ios/OfflineTikTokPlayer/UI/LibraryView.swift',
     'ios/OfflineTikTokPlayer/UI/MediaThumbnail.swift',
@@ -280,7 +282,7 @@ NATIVE_PROOFS = (
     (44717676441, "7d30dccbdaf8d909c1076c26e300f79bff3192ad", ".github/workflows/loop-picture-recovery.yml", "codex/verify-current-player-startup"),
     (45126640664, "ce8553dfceb8416f7b4272dea57b91c2cc1a9f78", ".github/workflows/loop-picture-recovery.yml", "codex/smooth-video-fix"),
     (45216759712, SOURCE_BASE, ".github/workflows/loop-picture-recovery.yml", "codex/library-ui-overhaul"),
-    (50037771469, SOURCE, ".github/workflows/loop-picture-recovery.yml", "fix/audio-silence-recovery"),
+    (50443922406, SOURCE, ".github/workflows/loop-picture-recovery.yml", "fix/audio-silence-recovery"),
 )
 
 
