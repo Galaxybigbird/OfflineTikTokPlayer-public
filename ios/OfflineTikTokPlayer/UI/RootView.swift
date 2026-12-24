@@ -12,6 +12,7 @@ struct RootView: View {
                 switch app.tab {
                 case .player: FeedView()
                 case .library: LibraryView(importing: $importing)
+                case .elevitality: ElevitalityView()
                 case .downloads: DownloadsView()
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -20,6 +21,7 @@ struct RootView: View {
                 HStack {
                     tab(.player, icon: "play.rectangle.fill")
                     tab(.library, icon: "rectangle.stack.fill")
+                    tab(.elevitality, icon: "books.vertical.fill")
                     tab(.downloads, icon: "arrow.down.circle.fill")
                 }
                 .padding(.top, 9).padding(.horizontal, 12).padding(.bottom, 3)
@@ -59,7 +61,7 @@ struct RootView: View {
             if tab != .player, app.isClearDisplay {
                 app.setClearDisplay(false)
             }
-            if tab == .library, app.network.isConnected, app.account.hasSavedConnection {
+            if (tab == .library || tab == .elevitality), app.network.isConnected, app.account.hasSavedConnection {
                 Task { await app.library.refresh(silently: true) }
             }
         }
@@ -73,6 +75,7 @@ struct RootView: View {
             VStack(spacing: 4) {
                 Image(systemName: icon).font(.system(size: 21, weight: .semibold))
                 Text(tab.rawValue).font(.caption2.weight(.semibold))
+                    .lineLimit(1).minimumScaleFactor(0.75)
             }
             .foregroundStyle(app.tab == tab ? .white : .gray)
             .frame(maxWidth: .infinity, minHeight: 44)

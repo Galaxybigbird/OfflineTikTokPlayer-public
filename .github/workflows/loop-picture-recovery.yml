@@ -1,7 +1,7 @@
 name: Verify audio continuity, library UI, A/V sync, picture continuity and recovery
 on:
   push:
-    branches: [fix/audio-silence-recovery]
+    branches: [feature/elevitality]
 permissions:
   contents: read
 jobs:
@@ -19,7 +19,7 @@ jobs:
       - name: Verify audio graph, PCM renderer and frame-request baselines stayed untouched
         run: |
           set -euo pipefail
-          base=afad5c9e6fbb25d7cbd53d58033da912ea096ddc
+          base=b7ef8b250b8636e2a74b7f8110a4d131198b90d4
           git diff --exit-code "$base" HEAD -- \
             ios/OfflineTikTokPlayer/Playback/ContinuousAudioGraph.swift \
             ios/PlayerCore/Sources/PlayerCore/ContinuousPCMRenderer.swift \
@@ -35,7 +35,7 @@ jobs:
             ios/OfflineTikTokPlayer/App/{AppModel,OfflineTikTokPlayerApp}.swift \
             ios/OfflineTikTokPlayer/Services/{ArtworkStore,LibraryRepository,MicrosoftAccount,NetworkStatus,OfflineDownloads,OneDriveClient}.swift \
             ios/OfflineTikTokPlayer/Support/AppFiles.swift \
-            ios/OfflineTikTokPlayer/UI/{FeedPager,FeedView,LibraryView,MediaThumbnail,RootView}.swift \
+            ios/OfflineTikTokPlayer/UI/{DownloadsView,ElevitalityView,FeedPager,FeedView,LibraryView,MediaThumbnail,RootView}.swift \
             ios/OfflineTikTokPlayer/Playback/{ContinuousAudioPlayer,ContinuousPictureInPicture,IsolatedVideoRecovery,PlaybackBuffer,PlaybackPresentationPolicy,PlaybackService,SpeakerAudioMix,StreamingVideoFrames}.swift \
             ios/OfflineTikTokPlayerTests/{AudioOnlyContinuityTests,AudioOutputContinuityTests,ContinuousAudioPlayerTests,ContinuousPictureInPictureTests,LibraryRefreshTests,NativeMediaTests,NativeStreamingPlaybackTests,PhonePlaybackReliabilityTests,PictureRecoveryTests,PlaybackContinuityTests,PlaybackPresentationPolicyTests,PlaybackSelectionVideoRegressionTests,SpeakerAudioTests,StreamingVideoFramesTests,VideoPresentationContinuityTests}.swift \
             ios/OfflineTikTokPlayerUITests/PlayerShellTests.swift
@@ -278,6 +278,7 @@ jobs:
             "$phone_rel/testNativePlayableSavedVideoSurvivesPCMPreparationRejection" \
             "$phone_rel/testKnownNativeSourceCannotBePreparedAgainByRepeatOneWarmup" || gate_status=1
           run_checked LibraryShellUI \
+            "$shell/testCourseSectionsAndOfflineSelectionKeepWebLessonsOutOfDownloads" \
             "$shell/testLibraryAndPlaybackSettingsAreReachable" \
             "$shell/testPersonalPlaylistPersistsAndActivityHasSeparateDestinations" \
             "$shell/testColdLaunchClearsSelectionAndBackgroundReturnKeepsIt" \

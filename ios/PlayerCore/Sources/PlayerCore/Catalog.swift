@@ -179,6 +179,7 @@ public struct LibraryCatalog: Codable, Sendable {
     public let media: [MediaRecord]
     public let playlists: [PlaylistRecord]
     public let mediaByID: [String: MediaRecord]
+    public let libraryVideoCount: Int
     private let searchIndex = CatalogSearchIndex()
     enum CodingKeys: String, CodingKey {
         case schemaVersion, libraryID = "libraryId", updatedAt, media, playlists
@@ -219,6 +220,7 @@ public struct LibraryCatalog: Codable, Sendable {
         self.schemaVersion = schemaVersion; self.libraryID = libraryID; self.updatedAt = updatedAt
         self.media = media; self.playlists = playlists
         mediaByID = byID
+        libraryVideoCount = media.count - media.count(where: \.isElevitalityLesson)
     }
 
     fileprivate init(validatedLibraryID: String, media: [MediaRecord], playlists: [PlaylistRecord],
@@ -229,6 +231,7 @@ public struct LibraryCatalog: Codable, Sendable {
         byID.reserveCapacity(media.count)
         for item in media { byID[item.id] = item }
         mediaByID = byID
+        libraryVideoCount = media.count - media.count(where: \.isElevitalityLesson)
     }
 
     public init(from decoder: Decoder) throws {
@@ -274,14 +277,14 @@ public struct LibraryCatalog: Codable, Sendable {
     /// locally imported items or retaining removed enhancements.
     public func withoutLocalItemsOrStreamEnhancements() -> LibraryCatalog {
         let cloudMedia: [MediaRecord] = media.compactMap { item in
-            guard !item.id.hasPrefix("local:") else { return nil }
+            guard !item.id.hasPrefix("local:"), !item.isElevitalityLesson else { return nil }
             var copy = item
             copy.streamEnhancement = nil
             return copy
         }
         let cloudIDs = Set(cloudMedia.map(\.id))
         let cloudPlaylists: [PlaylistRecord] = playlists.compactMap { playlist in
-            guard !playlist.id.hasPrefix("local:") else { return nil }
+            guard !playlist.id.hasPrefix("local:"), !playlist.isElevitalitySection else { return nil }
             let filtered = playlist.itemIDs.filter { cloudIDs.contains($0) }
             if filtered.count == playlist.itemIDs.count { return playlist }
             return PlaylistRecord(id: playlist.id, name: playlist.name, itemIDs: filtered)
@@ -297,6 +300,7 @@ public struct LibraryCatalog: Codable, Sendable {
         var seen = Set<String>()
         return ordered.filter { id in
             guard let item = mediaByID[id], seen.insert(id).inserted else { return false }
+            if item.isElevitalityLesson && selected.isEmpty && itemIDs == nil && !offlineOnly { return false }
             return localIDs.contains(id) || (!offlineOnly && item.status == .ready && item.asset != nil)
         }
     }

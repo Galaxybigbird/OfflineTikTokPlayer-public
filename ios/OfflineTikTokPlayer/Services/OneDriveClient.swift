@@ -15,6 +15,7 @@ actor OneDriveClient {
         let libraryID: String
         let catalogETag: String?
         let qualityETag: String?
+        var elevitalityETag: String? = nil
     }
 
     enum CatalogSyncResult: Sendable {
@@ -130,8 +131,21 @@ actor OneDriveClient {
         } else {
             qualityMatchesStamp = stamp?.qualityETag == nil
         }
-        if catalogMatchesStamp && qualityMatchesStamp {
+        let course = children.value.first { $0.name == Elevitality.catalogName }
+        let courseMatchesStamp = course.map { $0.eTag != nil && $0.eTag == stamp?.elevitalityETag }
+            ?? (stamp?.elevitalityETag == nil)
+        if catalogMatchesStamp && qualityMatchesStamp && courseMatchesStamp {
             return .unchanged
+        }
+
+        // An update to course lessons alone should not download or strip the
+        // playback enhancements of the much larger TikTok catalog.
+        if catalogMatchesStamp && qualityMatchesStamp, let existing, let course {
+            let index = try await readElevitality(course)
+            let updated = try existing.replacingElevitality(with: index)
+            var next = stamp
+            next?.elevitalityETag = course.eTag
+            return .updated(updated, stamp: next)
         }
 
         let baseCatalog: LibraryCatalog
@@ -150,10 +164,48 @@ actor OneDriveClient {
         // The quality worker never rewrites the importer's catalog. A stale,
         // unavailable or mismatched index must leave the original library usable.
         let (merged, appliedQualityETag) = await withStreamQuality(baseCatalog, item: quality, existing: existing)
-        let nextStamp = item.eTag.map {
-            CatalogSyncStamp(libraryID: merged.libraryID, catalogETag: $0, qualityETag: appliedQualityETag)
+        var finalCatalog = merged
+        var courseTag: String?
+        if let course {
+            do {
+                let index: LibraryCatalog
+                if courseMatchesStamp, let existing, existing.libraryID == merged.libraryID,
+                   !existing.elevitalitySections.isEmpty {
+                    index = try existing.elevitalitySnapshot()
+                } else {
+                    index = try await readElevitality(course)
+                }
+                finalCatalog = try merged.replacingElevitality(with: index)
+                courseTag = course.eTag
+            } catch {
+                // Keep the last usable outline and retry on the next refresh.
+                // A broken optional file must not block TikTok or change accounts.
+                if let existing, existing.libraryID == merged.libraryID,
+                   let previous = try? existing.elevitalitySnapshot(),
+                   let preserved = try? merged.replacingElevitality(with: previous) {
+                    finalCatalog = preserved
+                }
+            }
         }
-        return .updated(merged, stamp: nextStamp)
+        let nextStamp = item.eTag.map {
+            CatalogSyncStamp(libraryID: merged.libraryID, catalogETag: $0, qualityETag: appliedQualityETag,
+                             elevitalityETag: courseTag)
+        }
+        return .updated(finalCatalog, stamp: nextStamp)
+    }
+
+    private func readElevitality(_ item: DriveItem) async throws -> LibraryCatalog {
+        guard let size = item.size, (1...10 * 1024 * 1024).contains(size),
+              let url = item.downloadURL, url.scheme == "https", url.user == nil, url.password == nil else {
+            throw AppError.message("The Elevitality course outline is invalid. Sync it again from the PC helper.")
+        }
+        // Do not send the Graph Authorization header to the content host.
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        let (data, response) = try await session.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200, data.count == size else {
+            throw AppError.message("The Elevitality outline could not be loaded. Pull down to retry.")
+        }
+        return try Self.withReleasePool { try LibraryCatalog.decode(data) }
     }
 
     private func withStreamQuality(_ catalog: LibraryCatalog, item: DriveItem?,

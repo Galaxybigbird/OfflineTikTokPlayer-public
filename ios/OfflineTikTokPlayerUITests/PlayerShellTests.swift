@@ -4,6 +4,44 @@ import XCTest
 final class PlayerShellTests: XCTestCase {
     #if targetEnvironment(simulator)
     @MainActor
+    func testCourseSectionsAndOfflineSelectionKeepWebLessonsOutOfDownloads() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let fixture = #"""
+        {"schemaVersion":1,"libraryId":"test","updatedAt":"2026-01-15T00:00:00Z","media":[
+        {"id":"elevitality:lesson:42","title":"Sample talk | 2026-01-15","creator":"Example series","sourceURL":"https://www.elevitality.com/products/elevitality-master-your-mind/categories/12/posts/42","duration":50,"kind":"video","status":"ready","asset":{"driveId":"fixture","itemId":"video","fileName":"video.mp4","byteSize":20,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","contentType":"video/mp4"}},
+        {"id":"elevitality:lesson:43","title":"Online session","creator":"Example series","sourceURL":"https://www.elevitality.com/products/elevitality-master-your-mind/categories/12/posts/43","duration":0,"kind":"video","status":"unavailable"}],
+        "playlists":[{"id":"elevitality:section:12","name":"Example series","itemIds":["elevitality:lesson:42","elevitality:lesson:43"]}]}
+        """#
+        app.launchEnvironment["COURSE_TEST_CATALOG"] = Data(fixture.utf8).base64EncodedString()
+        app.launch()
+        let tab = app.buttons["tab.elevitality"]
+        XCTAssertTrue(tab.waitForExistence(timeout: 10))
+        tab.tap()
+        let section = app.descendants(matching: .any)["elevitality.section.elevitality:section:12"].firstMatch
+        XCTAssertTrue(section.waitForExistence(timeout: 8))
+        section.tap()
+        let ready = app.buttons["elevitality.lesson.elevitality:lesson:42"]
+        let online = app.buttons["elevitality.lesson.elevitality:lesson:43"]
+        XCTAssertTrue(ready.waitForExistence(timeout: 8))
+        XCTAssertTrue(ready.label.contains("2026-01-15"))
+        XCTAssertTrue(online.isEnabled)
+        app.buttons["elevitality.select"].tap()
+        let save = app.buttons["elevitality.saveSelected"]
+        XCTAssertTrue(save.waitForExistence(timeout: 5))
+        XCTAssertFalse(save.isEnabled)
+        XCTAssertFalse(online.isEnabled)
+        ready.tap()
+        XCTAssertTrue(save.isEnabled)
+        XCTAssertTrue(save.label.contains("1"))
+        app.buttons["elevitality.select"].tap()
+        app.buttons["tab.downloads"].tap()
+        tab.tap()
+        XCTAssertTrue(online.waitForExistence(timeout: 5))
+        XCTAssertTrue(online.isEnabled)
+    }
+
+    @MainActor
     func testColdLaunchClearsSelectionAndBackgroundReturnKeepsIt() async throws {
         continueAfterFailure = false
         let app = XCUIApplication()

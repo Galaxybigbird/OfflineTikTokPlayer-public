@@ -32,7 +32,7 @@ struct LibraryView: View {
     @State private var searchLimit = 100
 
     private var importedPlaylists: [PlaylistRecord] {
-        let imported = app.library.catalog.playlists.filter { !$0.id.hasPrefix("local:") }
+        let imported = app.library.catalog.playlists.filter { !$0.id.hasPrefix("local:") && !$0.isElevitalitySection }
         return app.personal.orderedPlaylists(imported)
     }
 
@@ -41,7 +41,7 @@ struct LibraryView: View {
     }
 
     private var totalVideosCount: Int {
-        app.library.catalog.media.count
+        app.library.catalog.libraryVideoCount
     }
 
     var body: some View {
@@ -155,7 +155,7 @@ struct LibraryView: View {
                     .foregroundStyle(.secondary)
                     .textCase(.uppercase)
                 Spacer()
-                if app.library.catalog.playlists.count > 1 {
+                if importedPlaylists.count + localPlaylists.count > 1 {
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
                             isMixing.toggle()
@@ -513,7 +513,7 @@ struct LibraryView: View {
         return playlist.itemIDs.first.flatMap { app.library.catalog.mediaByID[$0] }
     }
 
-    private func updateMatches() { matches = app.library.catalog.search(query) }
+    private func updateMatches() { matches = app.library.catalog.search(query).filter { !$0.isElevitalityLesson } }
 
     private func quickPlay(playlist: PlaylistRecord, destination: LibraryDestination, shuffle: Bool) {
         if let importedID = destination.importedID {

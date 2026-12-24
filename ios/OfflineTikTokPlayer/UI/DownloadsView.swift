@@ -25,7 +25,8 @@ struct DownloadsView: View {
                     if let record = app.downloads.records[id] {
                     VStack(alignment: .leading, spacing: 8) {
                         if let item = app.library.catalog.mediaByID[record.mediaID] {
-                            MediaRow(item: item, playlistIDs: [])
+                            MediaRow(item: item, playlistIDs: [], itemIDs: item.isElevitalityLesson ? [item.id] : nil,
+                                     source: item.isElevitalityLesson ? .downloads : nil)
                         } else { Text(record.mediaID).font(.subheadline) }
                         if !record.isReady {
                             HStack {

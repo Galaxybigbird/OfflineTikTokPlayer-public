@@ -40,6 +40,49 @@ private final class RequestState: @unchecked Sendable {
 
 @MainActor
 final class OneDriveClientTests: XCTestCase {
+    func testCourseOnlySyncRetainsMainLibraryAndNeverSendsMicrosoftCredentialsToFileHost() async throws {
+        let base = try LibraryCatalog(libraryID: "cloud-library", media: [.init(id: "old", title: "Library clip")], playlists: [])
+        let course = try LibraryCatalog(libraryID: base.libraryID,
+            media: [.init(id: "elevitality:lesson:42", title: "A session", creator: "Topic",
+                          sourceURL: Elevitality.course.absoluteString + "/categories/12/posts/42", status: .unavailable)],
+            playlists: [.init(id: "elevitality:section:12", name: "Topic", itemIDs: ["elevitality:lesson:42"])])
+        let bytes = try JSONEncoder().encode(course)
+        let state = RequestState()
+        state.set(["revision": "v1", "hits": 0])
+        let drive = client { request in
+            var s = state.get()
+            if request.url?.host == "graph.microsoft.com" {
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-token")
+                return (200, try JSONSerialization.data(withJSONObject: ["value": [
+                    ["id": "library", "name": "catalog.json", "eTag": "unchanged",
+                     "@microsoft.graph.downloadUrl": "https://content.example.test/library"],
+                    ["id": "course", "name": Elevitality.catalogName, "size": bytes.count, "eTag": s["revision"]!,
+                     "@microsoft.graph.downloadUrl": "https://content.example.test/course"]
+                ]]))
+            }
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            XCTAssertEqual(request.url?.path, "/course")
+            s["hits"] = (s["hits"] as? Int ?? 0) + 1
+            state.set(s)
+            return (200, s["broken"] as? Bool == true ? Data() : bytes)
+        }
+        let old = try JSONDecoder().decode(OneDriveClient.CatalogSyncStamp.self,
+            from: Data(#"{"libraryID":"cloud-library","catalogETag":"unchanged"}"#.utf8))
+        let first = try await drive.catalogUpdate(existing: base, stamp: old)
+        guard case .updated(let loaded, let stamp) = first else { return XCTFail("Course was missed") }
+        XCTAssertEqual(loaded.media.map(\.id), ["old", "elevitality:lesson:42"])
+        XCTAssertEqual(loaded.elevitalitySections, course.playlists)
+        XCTAssertEqual(stamp?.elevitalityETag, "v1")
+        let second = try await drive.catalogUpdate(existing: loaded, stamp: stamp)
+        guard case .unchanged = second else { return XCTFail("Unchanged course downloaded twice") }
+        XCTAssertEqual(state.get()["hits"] as? Int, 1)
+        state.set(["revision": "v2", "broken": true])
+        do {
+            _ = try await drive.catalogUpdate(existing: loaded, stamp: stamp)
+            XCTFail("An interrupted course must not replace the saved outline")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("Elevitality")) }
+    }
+
     func testPhoneRefreshWritesOnlyAppFolderAndWaitsForMatchingCompletedReply() async throws {
         let state = RequestState()
         let drive = client { request in

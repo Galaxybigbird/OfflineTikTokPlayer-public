@@ -157,12 +157,14 @@ private struct FeedPage: View {
             if !clearDisplay {
                 VStack {
                     HStack {
-                        Button { app.tab = .library } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
-                            .accessibilityLabel("Open library")
+                        Button { app.tab = item.isElevitalityLesson ? .elevitality : .library } label: {
+                            Image(systemName: "chevron.left").frame(width: 44, height: 44)
+                        }
+                        .accessibilityLabel(item.isElevitalityLesson ? "Open Elevitality" : "Open library")
                         Spacer(minLength: 8)
                         if isActive {
                             Menu {
-                                let imported = app.personal.orderedPlaylists(app.library.catalog.playlists)
+                                let imported = app.personal.orderedPlaylists(app.library.catalog.playlists.filter { !$0.isElevitalitySection })
                                 if !imported.isEmpty {
                                     Section("Playlists") {
                                         ForEach(imported) { playlist in

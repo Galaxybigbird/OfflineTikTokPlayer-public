@@ -2,7 +2,9 @@ import Observation
 import Foundation
 import PlayerCore
 
-enum AppTab: String, CaseIterable { case player = "Player", library = "Library", downloads = "Downloads" }
+enum AppTab: String, CaseIterable {
+    case player = "Player", library = "Library", elevitality = "Elevitality", downloads = "Downloads"
+}
 enum AppSheet: Hashable, Identifiable {
     case settings
     case newPlaylist
@@ -22,6 +24,7 @@ final class AppModel {
     let playback: PlaybackService
     let artwork: ArtworkStore
     var tab = AppTab.library
+    var elevitalityPath: [String] = []
     var sheet: AppSheet?
     var alert: String?
     var isClearDisplay = false
@@ -39,7 +42,20 @@ final class AppModel {
         let cloud = OneDriveClient(account: account)
         let network = NetworkStatus()
         let downloads = OfflineDownloads(cloud: cloud, network: network)
+        #if DEBUG && targetEnvironment(simulator)
+        let environment = ProcessInfo.processInfo.environment
+        let library: LibraryRepository
+        if let raw = environment["COURSE_TEST_CATALOG"], let data = Data(base64Encoded: raw),
+           let fixture = try? LibraryCatalog.decode(data) {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+            library = LibraryRepository(cloud: cloud, catalogURL: url)
+            try? library.install(fixture)
+        } else {
+            library = LibraryRepository(cloud: cloud)
+        }
+        #else
         let library = LibraryRepository(cloud: cloud)
+        #endif
         self.account = account; self.cloud = cloud; self.network = network
         self.downloads = downloads; self.library = library
         playback = PlaybackService(library: library, downloads: downloads, cloud: cloud, defaultRepeatMode: .one)
@@ -62,7 +78,6 @@ final class AppModel {
         DownloadAppDelegate.attach(downloads)
         #if DEBUG && targetEnvironment(simulator)
         // A UI test imports its own short movie on the first of two real process launches.
-        let environment = ProcessInfo.processInfo.environment
         if let rawID = environment["SESSION_TEST_MOVIE_ID"], let id = UUID(uuidString: rawID),
            let encoded = environment["SESSION_TEST_MOVIE_DATA"], let movie = Data(base64Encoded: encoded) {
             Task {
