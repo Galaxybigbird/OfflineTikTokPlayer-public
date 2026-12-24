@@ -1,11 +1,89 @@
 import XCTest
 import AVFoundation
+import MediaPlayer
 import UIKit
 import PlayerCore
 @testable import OfflineTikTokPlayer
 
 @MainActor
 final class PhonePlaybackReliabilityTests: XCTestCase {
+    /// Exercise the same public catalog wire format and saved-media lookup as the app.
+    private func courseService(_ fixture: SelectionVideoFixture) async throws -> PlaybackService {
+        var lessons: [MediaRecord] = []
+        for (index, sourceID) in fixture.ids.enumerated() {
+            let id = "elevitality:lesson:\(index + 1)"
+            let url = try XCTUnwrap(fixture.savedURLs[sourceID])
+            let (_, asset) = try await fixture.downloads.importLocal(url, mediaID: id)
+            let item = MediaRecord(id: id, title: "Practice \(index + 1)", creator: "Teacher",
+                sourceURL: Elevitality.course.absoluteString + "/categories/1/posts/\(index + 1)",
+                duration: 30, status: .ready, asset: asset)
+            var wire = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(item)) as? [String: Any])
+            if index == 0 { wire["lessonIntro"] = ["sourceSHA256": asset.sha256, "endSeconds": 4.25] }
+            lessons.append(try JSONDecoder().decode(MediaRecord.self, from: JSONSerialization.data(withJSONObject: wire)))
+        }
+        try fixture.library.install(LibraryCatalog(libraryID: "local:practice", media: lessons, playlists: [
+            PlaylistRecord(id: fixture.playlist, name: "Practice", itemIDs: lessons.map(\.id))
+        ]))
+        let service = fixture.service()
+        service.setRepeatMode(.one)
+        service.setAudioOnly(true)
+        service.start(playlistIDs: [fixture.playlist], at: lessons[0].id)
+        try await until { !service.isLoading && service.clock.position > 0.08 }
+        return service
+    }
+
+    func testAudioModeClaimsNowPlayingAndAdvertisesLessonTransport() async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        let service = try await courseService(fixture)
+        defer { service.pause() }
+        let session = AVAudioSession.sharedInstance()
+        XCTAssertEqual(session.category, .playback)
+        XCTAssertFalse(session.categoryOptions.contains(.mixWithOthers))
+        let commands = MPRemoteCommandCenter.shared()
+        XCTAssertTrue(commands.skipBackwardCommand.isEnabled && commands.skipForwardCommand.isEnabled)
+        XCTAssertEqual(commands.skipBackwardCommand.preferredIntervals.first?.intValue, 10)
+        XCTAssertEqual(commands.skipForwardCommand.preferredIntervals.first?.intValue, 10)
+        XCTAssertTrue(commands.previousTrackCommand.isEnabled && commands.nextTrackCommand.isEnabled)
+        XCTAssertTrue(commands.changePlaybackPositionCommand.isEnabled)
+        service.pause()
+        let info = try XCTUnwrap(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        XCTAssertEqual(info[MPMediaItemPropertyTitle] as? String, "Practice 1")
+        XCTAssertEqual(info[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0)
+        XCTAssertEqual(try XCTUnwrap(info[MPMediaItemPropertyPlaybackDuration] as? Double), 25.75, accuracy: 0.2)
+    }
+
+    func testLessonPiPSeeksTenSecondsAndPreservesPauseAndIntro() async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        let service = try await courseService(fixture)
+        service.pause()
+        let first = service.queue.currentID, start = service.clock.position
+        XCTAssertGreaterThanOrEqual(start, 4.2)
+        var completions = 0
+        service.handlePiPSkip(10) { completions += 1 }
+        try await until { completions == 1 }
+        XCTAssertEqual(service.queue.currentID, first)
+        XCTAssertEqual(service.clock.position, start + 10, accuracy: 0.2)
+        service.handlePiPSkip(-10) { completions += 1 }
+        try await until { completions == 2 }
+        XCTAssertEqual(service.clock.position, start, accuracy: 0.2)
+        service.handlePiPSkip(-10) { completions += 1 }
+        try await until { completions == 3 }
+        XCTAssertEqual(service.clock.position, 4.25, accuracy: 0.1)
+        XCTAssertFalse(service.wantsToPlay)
+        XCTAssertEqual(service.queue.currentID, first)
+        service.next()
+        try await until { !service.isLoading && service.clock.position > 0.05 }
+        XCTAssertEqual(service.queue.currentID, "elevitality:lesson:2")
+        XCTAssertLessThan(service.clock.position, 2, "A lesson with a different opening must start intact")
+        service.previous()
+        try await until { !service.isLoading && service.clock.position > 0.05 }
+        XCTAssertEqual(service.queue.currentID, first)
+        XCTAssertGreaterThanOrEqual(service.clock.position, 4.2)
+        service.pause()
+    }
+
     func testNativePlayableSavedVideoSurvivesPCMPreparationRejection() async throws {
         let fixture = try await SelectionVideoFixture(test: self)
         defer { fixture.remove() }

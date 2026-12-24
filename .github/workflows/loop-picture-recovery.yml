@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 4
+          fetch-depth: 32
           persist-credentials: false
       - name: Verify audio graph, PCM renderer and frame-request baselines stayed untouched
         run: |
@@ -221,6 +221,11 @@ jobs:
           }
           boot_simulator
           build_cases Fixed
+          run_checked LessonTransport \
+            "$phone_rel/testAudioModeClaimsNowPlayingAndAdvertisesLessonTransport" \
+            "$phone_rel/testLessonPiPSeeksTenSecondsAndPreservesPauseAndIntro" \
+            "$phone_rel/testPiPSkipNavigatesHistoryAndOverridesRepeatOneWithoutTenSecondSeek" \
+            "$phone_rel/testPiPSkipKeepsPausedStateAndAlwaysCompletesAtQueueEdges" || exit 1
           gate_status=0
           # Run smooth A/V sync & real-TikTok-profile proofs first (also warming the simulator host),
           # then measure full-resolution 1080p60 cadence and streaming/continuity without capture overhead,
