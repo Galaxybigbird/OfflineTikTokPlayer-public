@@ -10,56 +10,26 @@ import re
 import subprocess
 import sys
 import tempfile
-SOURCE_BASE = "afad5c9e6fbb25d7cbd53d58033da912ea096ddc"
-SOURCE = "b7ef8b250b8636e2a74b7f8110a4d131198b90d4"
-APP_TREE = "d9b288b51ec5b66f2d68ba4f53d47d9ee5d60a97"
-BASE_APP_TREE = "a0e4b4878818255cfed9a47eb1069132348d544e"
-CORE_TREE = "3a7ae69cbc2f0b1d903ad76a0299a2aa4a20619c"
+SOURCE_BASE = "b7ef8b250b8636e2a74b7f8110a4d131198b90d4"
+SOURCE = "3b6fd0604757ba7ac81701f300c002e3fec629d3"
+APP_TREE = "9029724c1774858d211d40ca5760ec86713b7f56"
+BASE_APP_TREE = "d9b288b51ec5b66f2d68ba4f53d47d9ee5d60a97"
+CORE_TREE = "6710757f9e407cc64d3acd3e84cd4e31c2403ae1"
 SIGNER_SHA = "ead74c3e3ca0938bdff58d4f09448ece01ac790388fda946bdc2e986f33d2e14"
 SOURCE_CHANGES = (
     '.github/workflows/loop-picture-recovery.yml',
+    'ios/OfflineTikTokPlayer.xcodeproj/project.pbxproj',
     'ios/OfflineTikTokPlayer/App/AppModel.swift',
-    'ios/OfflineTikTokPlayer/App/OfflineTikTokPlayerApp.swift',
-    'ios/OfflineTikTokPlayer/Playback/ContinuousAudioPlayer.swift',
-    'ios/OfflineTikTokPlayer/Playback/ContinuousPictureInPicture.swift',
-    'ios/OfflineTikTokPlayer/Playback/IsolatedVideoRecovery.swift',
-    'ios/OfflineTikTokPlayer/Playback/PlaybackBuffer.swift',
-    'ios/OfflineTikTokPlayer/Playback/PlaybackCacheLoader.swift',
-    'ios/OfflineTikTokPlayer/Playback/PlaybackPresentationPolicy.swift',
-    'ios/OfflineTikTokPlayer/Playback/PlaybackService.swift',
-    'ios/OfflineTikTokPlayer/Playback/SpeakerAudioMix.swift',
-    'ios/OfflineTikTokPlayer/Services/ArtworkStore.swift',
-    'ios/OfflineTikTokPlayer/Services/LibraryRepository.swift',
-    'ios/OfflineTikTokPlayer/Services/MicrosoftAccount.swift',
-    'ios/OfflineTikTokPlayer/Services/NetworkStatus.swift',
-    'ios/OfflineTikTokPlayer/Services/OfflineDownloads.swift',
     'ios/OfflineTikTokPlayer/Services/OneDriveClient.swift',
-    'ios/OfflineTikTokPlayer/Support/AppFiles.swift',
-    'ios/OfflineTikTokPlayer/UI/FeedPager.swift',
+    'ios/OfflineTikTokPlayer/UI/DownloadsView.swift',
+    'ios/OfflineTikTokPlayer/UI/ElevitalityView.swift',
     'ios/OfflineTikTokPlayer/UI/FeedView.swift',
     'ios/OfflineTikTokPlayer/UI/LibraryView.swift',
-    'ios/OfflineTikTokPlayer/UI/MediaThumbnail.swift',
     'ios/OfflineTikTokPlayer/UI/RootView.swift',
-    'ios/OfflineTikTokPlayerTests/AudioOutputContinuityTests.swift',
-    'ios/OfflineTikTokPlayerTests/LibraryRefreshTests.swift',
-    'ios/OfflineTikTokPlayerTests/NativeStreamingPlaybackTests.swift',
-    'ios/OfflineTikTokPlayerTests/PlaybackPresentationPolicyTests.swift',
-    'ios/OfflineTikTokPlayerTests/SpeakerAudioTests.swift',
     'ios/OfflineTikTokPlayerUITests/PlayerShellTests.swift',
-    'ios/PlayerCore/Sources/PlayerCore/AssetURLCache.swift',
     'ios/PlayerCore/Sources/PlayerCore/Catalog.swift',
-    'ios/PlayerCore/Sources/PlayerCore/PersonalLibrary.swift',
-    'ios/PlayerCore/Sources/PlayerCore/PlaybackQueue.swift',
-    'ios/PlayerCore/Sources/PlayerCore/PlaybackWarmupOrder.swift',
-    'ios/PlayerCore/Sources/PlayerCore/SpeakerAudioProcessor.swift',
-    'ios/PlayerCore/Tests/PlayerCoreTests/AssetURLTests.swift',
-    'ios/PlayerCore/Tests/PlayerCoreTests/CatalogTests.swift',
-    'ios/PlayerCore/Tests/PlayerCoreTests/PersonalLibraryTests.swift',
-    'ios/PlayerCore/Tests/PlayerCoreTests/PlaybackWarmupOrderTests.swift',
-    'ios/PlayerCore/Tests/PlayerCoreTests/QueueTests.swift',
-    'ios/PlayerCore/Tests/PlayerCoreTests/SpeakerAudioProcessorTests.swift',
-    'pc-helper/offline_tiktok/stream_quality.py',
-    'pc-helper/tests/test_stream_quality.py',
+    'ios/PlayerCore/Sources/PlayerCore/Elevitality.swift',
+    'ios/PlayerCore/Tests/PlayerCoreTests/ElevitalityTests.swift',
     'tests/cloud-adapter/OneDriveClientTests.swift',
 )
 REPOSITORY = "Galaxybigbird/OfflineTikTokPlayer-public"
@@ -281,8 +251,9 @@ NATIVE_PROOFS = (
     (44679911846, "05c050661162801d911254582f94d7f778ad4b76", ".github/workflows/loop-picture-recovery.yml", "codex/restore-video-queue"),
     (44717676441, "7d30dccbdaf8d909c1076c26e300f79bff3192ad", ".github/workflows/loop-picture-recovery.yml", "codex/verify-current-player-startup"),
     (45126640664, "ce8553dfceb8416f7b4272dea57b91c2cc1a9f78", ".github/workflows/loop-picture-recovery.yml", "codex/smooth-video-fix"),
-    (45216759712, SOURCE_BASE, ".github/workflows/loop-picture-recovery.yml", "codex/library-ui-overhaul"),
-    (50443922406, SOURCE, ".github/workflows/loop-picture-recovery.yml", "fix/audio-silence-recovery"),
+    (45216759712, "afad5c9e6fbb25d7cbd53d58033da912ea096ddc", ".github/workflows/loop-picture-recovery.yml", "codex/library-ui-overhaul"),
+    (50443922406, "b7ef8b250b8636e2a74b7f8110a4d131198b90d4", ".github/workflows/loop-picture-recovery.yml", "fix/audio-silence-recovery"),
+    (51595238513, SOURCE, ".github/workflows/loop-picture-recovery.yml", "feature/elevitality"),
 )
 
 
