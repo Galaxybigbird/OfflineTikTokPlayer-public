@@ -422,11 +422,7 @@ final class PlaybackService: NSObject {
         didSet {
             guard oldValue != skipLessonIntros else { return }
             preferences.set(skipLessonIntros, forKey: "skipLessonIntros")
-            guard current?.isElevitalityLesson == true else { return }
-            updateAudioSuccessor()
-            if isLoading { loadCurrent(position: clock.position) }
-            else if clock.position < playbackRange.start { seek(playbackRange.start) }
-            updateNowPlaying()
+            applyLessonTiming()
         }
     }
     var playbackRange: PlaybackRange {
@@ -434,6 +430,16 @@ final class PlaybackService: NSObject {
     }
     private func startTime(for item: MediaRecord?) -> Double {
         skipLessonIntros ? (item?.lessonStart ?? 0) : 0
+    }
+    private func applyLessonTiming() {
+        guard current?.isElevitalityLesson == true else { return }
+        updateAudioSuccessor()
+        let start = playbackRange.start
+        if clock.position < start {
+            if isLoading { loadCurrent(position: start) }
+            else { seek(start) }
+        }
+        updateNowPlaying()
     }
     private var speedHold: UUID?
     var isFastForwarding: Bool { speedHold != nil }
@@ -827,6 +833,7 @@ final class PlaybackService: NSObject {
     /// without interrupting the currently playing video or disturbing shuffle order.
     func catalogDidUpdate() {
         guard current != nil else { return }
+        applyLessonTiming()
         let playlistIDs: [String]
         switch activeSource {
         case .imported(let id): playlistIDs = [id]

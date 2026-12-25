@@ -16,6 +16,13 @@ actor OneDriveClient {
         let catalogETag: String?
         let qualityETag: String?
         var elevitalityETag: String? = nil
+
+        // Older releases cached the course ETag but dropped unknown lesson
+        // timings. Refresh just that outline once, even if its ETag matches.
+        private enum CodingKeys: String, CodingKey {
+            case libraryID, catalogETag, qualityETag
+            case elevitalityETag = "timedCourseETag"
+        }
     }
 
     enum CatalogSyncResult: Sendable {

@@ -241,6 +241,27 @@ final class PlayerShellTests: XCTestCase {
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.42)).doubleTap()
         expectTime(origin)
         XCTAssertTrue(app.images["player.paused"].exists, "Neither double tap should toggle playback")
+
+        // Exercise the recognizer itself, including release. Measure actual
+        // progress against wall time so slow UI clients cannot simulate 2×.
+        let surface = app.coordinate(withNormalizedOffset: CGVector(dx: 0.50, dy: 0.42))
+        surface.tap()
+        let playing = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.playbackSeconds(elapsed.label).map { $0 > origin } ?? false
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [playing], timeout: 7), .completed)
+        let start = ProcessInfo.processInfo.systemUptime
+        let from = try XCTUnwrap(playbackSeconds(elapsed.label))
+        surface.press(forDuration: 4.5)
+        let advanced = try XCTUnwrap(playbackSeconds(elapsed.label)) - from
+        let held = ProcessInfo.processInfo.systemUptime - start
+        XCTAssertGreaterThan(Double(advanced), held + 1, "A sustained press must advance faster than normal")
+        XCTAssertFalse(app.staticTexts["player.fastForward"].exists)
+        surface.tap()
+        XCTAssertTrue(app.images["player.paused"].waitForExistence(timeout: 5))
+        app.buttons["player.audioOnly"].tap()
+        XCTAssertTrue(app.buttons["audio.rewind"].waitForExistence(timeout: 8))
+        XCTAssertEqual(app.buttons["audio.playPause"].label, "Play")
     }
 
     private func playbackSeconds(_ label: String) -> Int? {

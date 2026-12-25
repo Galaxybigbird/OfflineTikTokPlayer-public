@@ -88,6 +88,19 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         XCTAssertEqual(service.clock.position, before, accuracy: 0.1)
         XCTAssertFalse(service.wantsToPlay)
         XCTAssertEqual(service.queue.currentID, "elevitality:lesson:1")
+
+        // A background course refresh can arrive after the listener chose a
+        // downloaded lesson. Apply its timing without restarting paused audio.
+        let catalog = fixture.library.catalog
+        var refreshed = catalog.media
+        refreshed[0].lessonIntro = LessonIntro(sourceSHA256: try XCTUnwrap(refreshed[0].asset?.sha256), endSeconds: 9)
+        try fixture.library.install(LibraryCatalog(libraryID: catalog.libraryID, media: refreshed, playlists: catalog.playlists))
+        service.catalogDidUpdate()
+        XCTAssertEqual(service.clock.position, 9, accuracy: 0.1)
+        XCTAssertFalse(service.wantsToPlay)
+        service.seekElapsed(3)
+        service.catalogDidUpdate()
+        XCTAssertEqual(service.clock.position, 12, accuracy: 0.1)
     }
 
     func testAudioModeClaimsNowPlayingAndAdvertisesLessonTransport() async throws {
