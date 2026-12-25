@@ -10,27 +10,16 @@ import re
 import subprocess
 import sys
 import tempfile
-SOURCE_BASE = "b7ef8b250b8636e2a74b7f8110a4d131198b90d4"
-SOURCE = "3b6fd0604757ba7ac81701f300c002e3fec629d3"
-APP_TREE = "9029724c1774858d211d40ca5760ec86713b7f56"
-BASE_APP_TREE = "d9b288b51ec5b66f2d68ba4f53d47d9ee5d60a97"
-CORE_TREE = "6710757f9e407cc64d3acd3e84cd4e31c2403ae1"
+SOURCE_BASE = "acba3b519be44b3f543c9c9a0460a9d44a3721ea"
+SOURCE = "95d1caa75814e2ee15a891609e7a1c5d54cd59c0"
+APP_TREE = "b91048ad2a794a9be84b3c937019fd0e4b3df171"
+BASE_APP_TREE = "cb4a3a962dfbe8ffe10d7641e94470849477a2b8"
+CORE_TREE = "14372daed161cd368f02e5656da3b777e4ef0eae"
 SIGNER_SHA = "ead74c3e3ca0938bdff58d4f09448ece01ac790388fda946bdc2e986f33d2e14"
 SOURCE_CHANGES = (
-    '.github/workflows/loop-picture-recovery.yml',
-    'ios/OfflineTikTokPlayer.xcodeproj/project.pbxproj',
-    'ios/OfflineTikTokPlayer/App/AppModel.swift',
-    'ios/OfflineTikTokPlayer/Services/OneDriveClient.swift',
-    'ios/OfflineTikTokPlayer/UI/DownloadsView.swift',
-    'ios/OfflineTikTokPlayer/UI/ElevitalityView.swift',
-    'ios/OfflineTikTokPlayer/UI/FeedView.swift',
-    'ios/OfflineTikTokPlayer/UI/LibraryView.swift',
-    'ios/OfflineTikTokPlayer/UI/RootView.swift',
-    'ios/OfflineTikTokPlayerUITests/PlayerShellTests.swift',
-    'ios/PlayerCore/Sources/PlayerCore/Catalog.swift',
-    'ios/PlayerCore/Sources/PlayerCore/Elevitality.swift',
-    'ios/PlayerCore/Tests/PlayerCoreTests/ElevitalityTests.swift',
-    'tests/cloud-adapter/OneDriveClientTests.swift',
+    'ios/OfflineTikTokPlayer/Playback/PlaybackService.swift',
+    'ios/PlayerCore/Sources/PlayerCore/VideoImageProgress.swift',
+    'ios/PlayerCore/Tests/PlayerCoreTests/VideoImageProgressTests.swift',
 )
 REPOSITORY = "Galaxybigbird/OfflineTikTokPlayer-public"
 SECRETS = ("APPLE_CERTIFICATE_BASE64", "APPLE_CERTIFICATE_PASSWORD",
@@ -253,7 +242,8 @@ NATIVE_PROOFS = (
     (45126640664, "ce8553dfceb8416f7b4272dea57b91c2cc1a9f78", ".github/workflows/loop-picture-recovery.yml", "codex/smooth-video-fix"),
     (45216759712, "afad5c9e6fbb25d7cbd53d58033da912ea096ddc", ".github/workflows/loop-picture-recovery.yml", "codex/library-ui-overhaul"),
     (50443922406, "b7ef8b250b8636e2a74b7f8110a4d131198b90d4", ".github/workflows/loop-picture-recovery.yml", "fix/audio-silence-recovery"),
-    (51595238513, SOURCE, ".github/workflows/loop-picture-recovery.yml", "feature/elevitality"),
+    (51595238513, "3b6fd0604757ba7ac81701f300c002e3fec629d3", ".github/workflows/loop-picture-recovery.yml", "feature/elevitality"),
+    (51695428564, SOURCE, ".github/workflows/loop-picture-recovery.yml", "feature/elevitality"),
 )
 
 
