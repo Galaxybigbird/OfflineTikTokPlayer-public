@@ -40,6 +40,42 @@ private final class RequestState: @unchecked Sendable {
 
 @MainActor
 final class OneDriveClientTests: XCTestCase {
+    func testFirstUpgradeRefreshesOnlyTheCourseWhenOldCacheDiscardedTimings() async throws {
+        let asset = AssetReference(driveID: "fixture", itemID: "file", fileName: "demo.mp4", byteSize: 1234,
+                                   sha256: String(repeating: "c", count: 64), contentType: "video/mp4")
+        var lesson = MediaRecord(id: "elevitality:lesson:42", title: "Lesson", creator: "Topic",
+            sourceURL: Elevitality.course.absoluteString + "/categories/12/posts/42", duration: 120, status: .ready, asset: asset)
+        let section = PlaylistRecord(id: "elevitality:section:12", name: "Topic", itemIDs: [lesson.id])
+        let saved = try LibraryCatalog(libraryID: "cloud-library", media: [lesson], playlists: [section])
+        lesson.lessonIntro = LessonIntro(sourceSHA256: asset.sha256, endSeconds: 47.25)
+        let bytes = try JSONEncoder().encode(LibraryCatalog(libraryID: saved.libraryID, media: [lesson], playlists: [section]))
+        let oldStamp = try JSONDecoder().decode(OneDriveClient.CatalogSyncStamp.self,
+            from: Data(#"{"libraryID":"cloud-library","catalogETag":"main","elevitalityETag":"same"}"#.utf8))
+        let state = RequestState()
+        let drive = client { request in
+            if request.url?.host == "graph.microsoft.com" {
+                return (200, try JSONSerialization.data(withJSONObject: ["value": [
+                    ["id": "main", "name": "catalog.json", "eTag": "main",
+                     "@microsoft.graph.downloadUrl": "https://content.example.test/library"],
+                    ["id": "course", "name": Elevitality.catalogName, "size": bytes.count, "eTag": "same",
+                     "@microsoft.graph.downloadUrl": "https://content.example.test/course"]
+                ]]))
+            }
+            XCTAssertEqual(request.url?.path, "/course")
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            state.set(["requests": (state.get()["requests"] as? Int ?? 0) + 1])
+            return (200, bytes)
+        }
+        let result = try await drive.catalogUpdate(existing: saved, stamp: oldStamp)
+        guard case .updated(let catalog, let stamp) = result else { return XCTFail("Ignored new lesson fields") }
+        XCTAssertEqual(catalog.media.first?.lessonStart, 47.25)
+        let cached = try JSONDecoder().decode(OneDriveClient.CatalogSyncStamp.self,
+            from: JSONEncoder().encode(XCTUnwrap(stamp)))
+        let next = try await drive.catalogUpdate(existing: catalog, stamp: cached)
+        guard case .unchanged = next else { return XCTFail("Timings should stay cached") }
+        XCTAssertEqual(state.get()["requests"] as? Int, 1)
+    }
+
     func testCourseOnlySyncRetainsMainLibraryAndNeverSendsMicrosoftCredentialsToFileHost() async throws {
         let base = try LibraryCatalog(libraryID: "cloud-library", media: [.init(id: "old", title: "Library clip")], playlists: [])
         let course = try LibraryCatalog(libraryID: base.libraryID,
