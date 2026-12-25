@@ -2907,12 +2907,16 @@ final class PlaybackService: NSObject {
         // Scale the overdue check with the clip's source frame interval (>= 80 ms)
         // so healthy 24/25 fps clips (40-41.7 ms/frame) do not trigger 33 Hz
         // displayedPixelBuffer readbacks or per-frame sample cursor spawns.
-        let lateThreshold = max(0.080, continuousPiP.sourceFrameIntervalSeconds * 1.6)
-        let submittedIsLate = continuousPiP.lastFramePositionSeconds.map { itemPosition - $0 >= lateThreshold }
+        let interval = continuousPiP.sourceFrameIntervalSeconds
+        let submitted = continuousPiP.lastFramePositionSeconds
+        let lateThreshold = max(0.080, interval * 1.6)
+        let submittedIsLate = submitted.map { itemPosition - $0 >= lateThreshold }
             ?? (itemPosition >= lateThreshold)
+        let inspectOutput = imageProgress.submissionsStalled(now: now, position: submitted,
+            imageEpoch: timeline.imageEpoch, interval: interval) || submittedIsLate
         // Keep ordinary compositor reads infrequent. A stopped picture tap can
         // be recognized from its cached PTS without touching the display layer.
-        guard now - lastImageProgressCheck >= (submittedIsLate ? 0.030 : 0.25) else { return }
+        guard now - lastImageProgressCheck >= (inspectOutput ? 0.030 : 0.25) else { return }
         lastImageProgressCheck = now
         guard player.currentItem === item else { return }
         let position: Double
@@ -2955,7 +2959,7 @@ final class PlaybackService: NSObject {
             }
         }
         var detached = false
-        if submittedIsLate && !authoredHold,
+        if inspectOutput && !authoredHold,
            lastOutputInspection?.timeline != timeline || now - (lastOutputInspection?.time ?? 0) >= 0.16 {
             lastOutputInspection = (timeline, now)
             detached = continuousPiP.isOutputDetached(for: timeline)

@@ -18,10 +18,27 @@ public struct VideoImageProgress {
     private var resumedSince: Double?
     private var newerImagesAfterRepair = 0
     private var timingObservation: (epoch: UInt64, position: Double)?
+    private var submission: (epoch: UInt64, position: Double, firstSeen: Double)?
     private let grace: Double
     public init(graceSeconds: Double = 1.5) {
         grace = graceSeconds.isFinite ? min(30, max(1.5, graceSeconds)) : 3
     }
+
+    /// A buffered picture can lead the playhead even after its output is lost.
+    /// This inexpensive check only requests inspection. An actual detachment
+    /// or a confirmed overdue source frame is still required for fast recovery.
+    public mutating func submissionsStalled(now: Double, position: Double?, imageEpoch: UInt64,
+                                            interval: Double) -> Bool {
+        guard let position, position.isFinite, position >= 0, now.isFinite,
+              interval.isFinite, interval > 0 else { submission = nil; return false }
+        guard let sample = submission, sample.epoch == imageEpoch, sample.position == position,
+              now >= sample.firstSeen else {
+            submission = (imageEpoch, position, now)
+            return false
+        }
+        return now - sample.firstSeen >= max(0.030, interval * 1.25)
+    }
+
     public mutating func isRepeatedDisplayedFrame(_ position: Double?, imageEpoch: UInt64) -> Bool {
         guard let position, position.isFinite, position >= 0 else { timingObservation = nil; return false }
         let repeated = timingObservation?.epoch == imageEpoch && timingObservation?.position == position

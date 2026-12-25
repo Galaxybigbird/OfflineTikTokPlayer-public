@@ -2,6 +2,32 @@ import XCTest
 @testable import PlayerCore
 
 final class VideoImageProgressTests: XCTestCase {
+    func testStoppedSubmissionsPromptInspectionEvenWhenTheLastFrameLeadsTheClock() {
+        var watch = VideoImageProgress()
+        let interval = 1.0 / 60
+        // A queued picture is ahead of audible time when the SDK output detaches.
+        XCTAssertFalse(watch.submissionsStalled(now: 1, position: 1.06, imageEpoch: 1, interval: interval))
+        XCTAssertTrue(watch.submissionsStalled(now: 1.034, position: 1.06, imageEpoch: 1, interval: interval))
+        XCTAssertEqual(watch.repairAttempts, 0, "A missing submission by itself cannot authorize a repair")
+        XCTAssertFalse(watch.submissionsStalled(now: 1.08, position: 1.06, imageEpoch: 2, interval: interval))
+        XCTAssertFalse(watch.submissionsStalled(now: 1.12, position: 1.08, imageEpoch: 2, interval: interval))
+        XCTAssertFalse(watch.submissionsStalled(now: 1.16, position: nil, imageEpoch: 2, interval: interval))
+        XCTAssertFalse(watch.submissionsStalled(now: 1.20, position: 1.08, imageEpoch: 2, interval: interval))
+        XCTAssertFalse(watch.submissionsStalled(now: 0.20, position: 1.08, imageEpoch: 2, interval: interval))
+    }
+
+    func testHealthyFrameRatesDoNotTriggerFrequentOutputInspections() {
+        for fps in [12.0, 23.976, 24, 25, 30, 50, 60] {
+            var watch = VideoImageProgress()
+            for tick in 0...300 {
+                let now = Double(tick) / 30
+                let submitted = floor(now * fps) / fps
+                XCTAssertFalse(watch.submissionsStalled(now: now, position: submitted, imageEpoch: 1,
+                                                        interval: 1 / fps), "fps=\(fps) tick=\(tick)")
+            }
+        }
+    }
+
     func testSourceTimingIsOnlyRequestedForARepeatedImageInTheSameEpoch() {
         var watch = VideoImageProgress()
         for tick in 1...12 {
