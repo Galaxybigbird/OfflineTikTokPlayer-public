@@ -102,6 +102,9 @@ struct FeedView: View {
                 Button("Picture in Picture") {
                     app.playback.startPiP()
                 }
+                Button("Settings") {
+                    DispatchQueue.main.async { app.sheet = .settings }
+                }
                 if !app.downloads.readyIDs.contains(item.id) {
                     Button("Save offline") {
                         app.downloads.enqueue([item])
@@ -129,7 +132,8 @@ struct FeedView: View {
 private struct FeedPage: View {
     let item: MediaRecord
     let isActive: Bool
-    let onLongPress: () -> Void
+    let showOptions: () -> Void
+    @State private var seekFeedback: SeekFeedback?
     @Environment(AppModel.self) private var app
 
     var body: some View {
@@ -140,11 +144,12 @@ private struct FeedPage: View {
                 isReady: app.playback.isVideoReady || app.playback.hasRetainedVideoFrame) {
                 MediaThumbnail(item: item, backdrop: .black, maxPixelSize: 720)
             }
-            Color.clear.contentShape(Rectangle())
-                .onLongPressGesture(minimumDuration: 0.45, maximumDistance: 12) {
-                    if isActive { onLongPress() }
+            if isActive {
+                PlaybackTouches(playback: app.playback, mediaID: item.id) { forward in
+                    seekFeedback = SeekFeedback(forward: forward)
                 }
-                .onTapGesture { if isActive { app.playback.toggle() } }
+                .accessibilityHidden(true)
+            }
             if !clearDisplay {
                 LinearGradient(colors: [.black.opacity(0.5), .clear, .clear, .black.opacity(0.85)], startPoint: .top, endPoint: .bottom)
                     .allowsHitTesting(false)
@@ -153,6 +158,7 @@ private struct FeedPage: View {
             if isActive, app.playback.isLoading { ProgressView().tint(.white).scaleEffect(1.3).allowsHitTesting(false) }
             else if isActive, !app.playback.wantsToPlay {
                 Image(systemName: "play.fill").font(.system(size: 66)).foregroundStyle(.white.opacity(0.75)).allowsHitTesting(false)
+                    .accessibilityLabel("Paused").accessibilityIdentifier("player.paused")
             }
             if !clearDisplay {
                 VStack {
@@ -235,6 +241,8 @@ private struct FeedPage: View {
                         }
                         Spacer(minLength: 8)
                         HStack(spacing: 0) {
+                            AudioModeButton(identifier: "player.audioOnly", compact: true)
+                                .disabled(!isActive)
                             Button {
                                 withAnimation(.easeInOut(duration: 0.2)) {
                                     app.setClearDisplay(true)
@@ -245,8 +253,10 @@ private struct FeedPage: View {
                             .accessibilityLabel("Clear display")
                             .accessibilityIdentifier("player.clearDisplay")
                             .disabled(!isActive)
-                            Button { app.sheet = .settings } label: { Image(systemName: "gearshape").frame(width: 44, height: 44) }
-                                .accessibilityLabel("Settings")
+                            Button(action: showOptions) { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
+                                .accessibilityLabel("Video options")
+                                .accessibilityIdentifier("player.options")
+                                .disabled(!isActive)
                         }
                     }
                     Spacer()
@@ -298,6 +308,24 @@ private struct FeedPage: View {
                     if isActive { SeekBar(playback: app.playback, mediaID: item.id).id(item.id).padding(.horizontal, 12).padding(.bottom, 6) }
                 }
                 .transition(.opacity)
+            }
+            if isActive, app.playback.isFastForwarding {
+                Text("2×").font(.headline.monospacedDigit())
+                    .padding(.horizontal, 17).padding(.vertical, 8)
+                    .background(.black.opacity(0.72), in: Capsule())
+                    .accessibilityIdentifier("player.fastForward")
+                    .frame(maxHeight: .infinity, alignment: .top).padding(.top, 70)
+                    .allowsHitTesting(false)
+            } else if isActive, let feedback = seekFeedback {
+                Image(systemName: feedback.forward ? "goforward.10" : "gobackward.10")
+                    .font(.system(size: 32, weight: .medium))
+                    .frame(width: 72, height: 72).background(.black.opacity(0.60), in: Circle())
+                    .frame(maxWidth: .infinity, alignment: feedback.forward ? .trailing : .leading)
+                    .padding(.horizontal, 68).allowsHitTesting(false)
+                    .task(id: feedback.id) {
+                        do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                        if seekFeedback?.id == feedback.id { seekFeedback = nil }
+                    }
             }
         }
         .foregroundStyle(.white)
@@ -352,32 +380,106 @@ private struct FeedPage: View {
     }
 }
 
+private struct SeekFeedback: Identifiable {
+    let id = UUID()
+    let forward: Bool
+}
+
+/// Let the scrolling parent win vertical drags. The single tap must wait for
+/// the double tap, and a hold must always release its own rate change.
+private struct PlaybackTouches: UIViewRepresentable {
+    let playback: PlaybackService
+    let mediaID: String
+    let onSeek: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        let coordinator = context.coordinator
+        let tap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.singleTap))
+        let doubleTap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.doubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        let hold = UILongPressGestureRecognizer(target: coordinator, action: #selector(Coordinator.hold(_:)))
+        hold.minimumPressDuration = 0.35
+        hold.allowableMovement = 14
+        tap.require(toFail: doubleTap)
+        tap.require(toFail: hold)
+        view.addGestureRecognizer(tap)
+        view.addGestureRecognizer(doubleTap)
+        view.addGestureRecognizer(hold)
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        if context.coordinator.owner.mediaID != mediaID { context.coordinator.releaseHold() }
+        context.coordinator.owner = self
+    }
+
+    static func dismantleUIView(_ view: UIView, coordinator: Coordinator) { coordinator.releaseHold() }
+
+    @MainActor final class Coordinator: NSObject {
+        var owner: PlaybackTouches
+        private var holdToken: UUID?
+        init(_ owner: PlaybackTouches) { self.owner = owner }
+
+        @objc func singleTap() {
+            guard owner.playback.queue.currentID == owner.mediaID else { return }
+            owner.playback.toggle()
+        }
+        @objc func doubleTap(_ sender: UITapGestureRecognizer) {
+            guard let view = sender.view, owner.playback.queue.currentID == owner.mediaID,
+                  !owner.playback.isLoading, owner.playback.clock.duration > 0 else { return }
+            let forward = sender.location(in: view).x >= view.bounds.midX
+            owner.playback.seekTenSeconds(forward: forward)
+            owner.onSeek(forward)
+        }
+        @objc func hold(_ sender: UILongPressGestureRecognizer) {
+            switch sender.state {
+            case .began:
+                holdToken = owner.playback.beginFastForward(for: owner.mediaID)
+            case .ended, .cancelled, .failed:
+                releaseHold()
+            default: break
+            }
+        }
+        func releaseHold() {
+            if let token = holdToken { owner.playback.endFastForward(token) }
+            holdToken = nil
+        }
+    }
+}
+
 struct SeekBar: View {
     let playback: PlaybackService
     let mediaID: String
+    var showRemaining = false
     @State private var scrub = PlaybackScrub()
-    private var displayedPosition: Double { min(max(0, scrub.position ?? playback.clock.position), max(1, playback.clock.duration)) }
+    private var elapsed: Double { playback.playbackRange.elapsed(at: playback.clock.position) }
+    private var duration: Double { playback.playbackRange.duration }
+    private var displayedPosition: Double { min(max(0, scrub.position ?? elapsed), max(1, duration)) }
     var body: some View {
         VStack(spacing: 0) {
             Slider(value: Binding(get: { displayedPosition }, set: { scrub.update($0, mediaID: mediaID) }),
-                   in: 0...max(1, playback.clock.duration)) { editing in
-                if editing { scrub.begin(mediaID: mediaID, position: playback.clock.position) }
+                   in: 0...max(1, duration)) { editing in
+                if editing { scrub.begin(mediaID: mediaID, position: elapsed) }
                 else if let value = scrub.finish(mediaID: playback.queue.currentID ?? ""), playback.queue.currentID == mediaID {
-                    playback.seek(value)
+                    playback.seekElapsed(value)
                 }
-            }.tint(.white).disabled(playback.isLoading || playback.clock.duration <= 0).accessibilityLabel("Playback position")
+            }.tint(.white).disabled(playback.isLoading || duration <= 0).accessibilityLabel("Playback position")
                 .accessibilityAdjustableAction { direction in
                     guard playback.queue.currentID == mediaID else { return }
                     switch direction {
-                    case .increment: playback.seek(playback.clock.position + 5)
-                    case .decrement: playback.seek(playback.clock.position - 5)
+                    case .increment: playback.seekElapsed(elapsed + 5)
+                    case .decrement: playback.seekElapsed(elapsed - 5)
                     @unknown default: break
                     }
                 }
             HStack {
                 Text(time(displayedPosition)).accessibilityIdentifier("playback.elapsed")
                 Spacer()
-                Text(time(playback.clock.duration))
+                Text(showRemaining ? "−" + time(duration - displayedPosition) : time(duration))
             }.font(.caption2.monospacedDigit()).foregroundStyle(.white.opacity(0.8))
         }
         .onChange(of: playback.isLoading) { _, loading in if loading { scrub = PlaybackScrub() } }

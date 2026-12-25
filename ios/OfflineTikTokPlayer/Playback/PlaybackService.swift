@@ -408,13 +408,36 @@ final class PlaybackService: NSObject {
     var audioOnly: Bool {
         didSet {
             guard oldValue != audioOnly else { return }
+            cancelFastForward()
             preferences.set(audioOnly, forKey: "audioOnly")
+            configureAudio()
+            if intent.canPlay { activateAudio() }
             applyPresentation(presentationPolicy.setAudioOnly(audioOnly))
             recordDiagnostic(audioOnly ? .audioOnlySelected : .videoSelected)
             updateNowPlaying()
         }
     }
     var isAudioOnly: Bool { audioOnly }
+    var skipLessonIntros: Bool {
+        didSet {
+            guard oldValue != skipLessonIntros else { return }
+            preferences.set(skipLessonIntros, forKey: "skipLessonIntros")
+            guard current?.isElevitalityLesson == true else { return }
+            updateAudioSuccessor()
+            if isLoading { loadCurrent(position: clock.position) }
+            else if clock.position < playbackRange.start { seek(playbackRange.start) }
+            updateNowPlaying()
+        }
+    }
+    var playbackRange: PlaybackRange {
+        PlaybackRange(start: startTime(for: current), duration: clock.duration)
+    }
+    private func startTime(for item: MediaRecord?) -> Double {
+        skipLessonIntros ? (item?.lessonStart ?? 0) : 0
+    }
+    private var speedHold: UUID?
+    var isFastForwarding: Bool { speedHold != nil }
+    private var transportRate: Float { isFastForwarding ? 2 : 1 }
     @ObservationIgnored private var presentationPolicy = PlaybackPresentationPolicy()
     @ObservationIgnored private var diagnostics = PlaybackDiagnosticJournal(capacity: 128)
     #if DEBUG
@@ -643,6 +666,10 @@ final class PlaybackService: NSObject {
     @ObservationIgnored private var endedDuringScroll = false
     @ObservationIgnored private var reachedPreparedEnd = false
     @ObservationIgnored private var lastNowPlayingUpdate = Date.distantPast
+    @ObservationIgnored var artworkStore: ArtworkStore?
+    @ObservationIgnored private var artworkTask: Task<Void, Never>?
+    @ObservationIgnored private var artworkMediaID: String?
+    @ObservationIgnored private var nowPlayingArtwork: MPMediaItemArtwork?
     #if DEBUG
     private let fixtureBookmarkURL: URL?
     #endif
@@ -688,6 +715,7 @@ final class PlaybackService: NSObject {
         automaticPiP = preferences.bool(forKey: "automaticPiP")
         let restoredAudioOnly = preferences.bool(forKey: "audioOnly")
         audioOnly = restoredAudioOnly
+        skipLessonIntros = preferences.object(forKey: "skipLessonIntros") as? Bool ?? true
         presentationPolicy = PlaybackPresentationPolicy(audioOnly: restoredAudioOnly)
         super.init()
         queue.repeatMode = defaultRepeatMode
@@ -872,6 +900,7 @@ final class PlaybackService: NSObject {
         updateNowPlaying()
     }
     func pause() {
+        cancelFastForward(resumeNormalRate: false)
         beginAudioCommand()
         videoClockSyncActive = nil
         imageProgressOwner = nil; imageProgress = VideoImageProgress(); lastImageProgressCheck = 0
@@ -984,7 +1013,29 @@ final class PlaybackService: NSObject {
         sampleContinuousAudio(handleEnd: false); buffer.synchronize(); queue.repeatMode = mode; prepareUpcoming()
     }
     func cycleRepeat() { setRepeatMode(queue.repeatMode.next) }
-    func seek(_ seconds: Double) {
+    func seekElapsed(_ seconds: Double) {
+        guard seconds.isFinite else { return }
+        seek(playbackRange.sourceTime(for: seconds))
+    }
+
+    /// The two edges of the picture always seek within the current video.
+    func seekTenSeconds(forward: Bool) {
+        guard current != nil, !isLoading, clock.duration > 0 else { return }
+        seek(playbackRange.skipping(forward: forward, from: clock.position))
+    }
+
+    /// PiP and remote interval commands have always navigated short videos.
+    /// Only a course lesson interprets them as an actual time interval.
+    func skip(forward: Bool) {
+        guard let item = current else { return }
+        if item.isElevitalityLesson { seekTenSeconds(forward: forward) }
+        else if forward { next(autoplay: wantsToPlay) }
+        else { previous(autoplay: wantsToPlay) }
+    }
+
+    func seek(_ requestedSeconds: Double) {
+        guard requestedSeconds.isFinite else { return }
+        let seconds = max(playbackRange.start, requestedSeconds)
         beginAudioCommand()
         pausedSyncRetryCount = 0
         videoClockSyncActive = nil
@@ -1050,9 +1101,11 @@ final class PlaybackService: NSObject {
         updateNowPlaying()
     }
 
-    private func loadCurrent(position: Double = 0, forceRemote: Bool = false, adopting: PlaybackBuffer.Prepared? = nil,
+    private func loadCurrent(position requestedPosition: Double = 0, forceRemote: Bool = false, adopting: PlaybackBuffer.Prepared? = nil,
                              audioAlreadySelected: Bool = false, preferRetainedPreviousStart: Bool = false,
                              useOriginal: Bool = false) {
+        cancelFastForward()
+        let position = max(startTime(for: current), requestedPosition)
         // A different clip must not uncover the preceding clip's held pixels.
         // Same-media seeks and loops keep their already displayed picture.
         if displayedVideoMediaID != queue.currentID { displayedVideoMediaID = nil }
@@ -1089,6 +1142,7 @@ final class PlaybackService: NSObject {
         warmTask?.cancel()
         clock.reset(position: position, duration: current?.duration ?? 0)
         isLoading = true
+        if audioOnly { updateNowPlaying() }
         let allowRemote = downloads.network.isConnected && !downloads.readyIDs.contains(queue.currentID ?? "")
         continuousAudio.setWindow(Set([queue.currentID, previousID, nextID].compactMap { $0 }))
         // An automatic AVQueuePlayer advance must obey the same Saved/offline
@@ -1139,7 +1193,7 @@ final class PlaybackService: NSObject {
             guard let self else { return }
             var visited = Set<String>()
             while let item = self.current, visited.insert(item.id).inserted {
-                let itemPosition = resume.seconds(for: item.id)
+                let itemPosition = max(self.startTime(for: item), resume.seconds(for: item.id))
                 self.clock.reset(position: itemPosition, duration: item.duration)
                 var failurePhase: PlaybackDiagnosticPhase = .sourceResolutionFailed
                 do {
@@ -1359,7 +1413,7 @@ final class PlaybackService: NSObject {
         let request = generation
         if let presentation = videoPresentation, presentation.request == request {
             if continuousPiP.installTimeline(presentation.ticket, positionSeconds: clock.position,
-                durationSeconds: clock.duration, isPlaying: intent.canPlay) {
+                durationSeconds: clock.duration, isPlaying: intent.canPlay, displayRate: transportRate) {
                 _ = continuousPiP.activate(presentation.ticket)
             }
         }
@@ -1367,7 +1421,10 @@ final class PlaybackService: NSObject {
         if videoAllowed { monitorFirstFrame(item, request: request) }
         guard usesNativeAudio, generation == request, observedItem === item, player.currentItem === item else { return }
         updateAudioSuccessor()
-        if intent.canPlay { player.play() } else { player.pause() }
+        if intent.canPlay {
+            if isFastForwarding { player.playImmediately(atRate: transportRate) }
+            else { player.play() }
+        } else { player.pause() }
         updateNowPlaying()
     }
 
@@ -2412,7 +2469,11 @@ final class PlaybackService: NSObject {
             return
         }
         var following = queue
-        let naturalID = isInteractingWithFeed ? nil : following.next(explicit: false)
+        // A staged successor starts at sample zero. Hand trimmed starts back
+        // to loadCurrent/seek, including a repeat of the active recording.
+        let naturalID = isInteractingWithFeed ? nil : following.next(explicit: false).flatMap { id in
+            startTime(for: library.catalog.mediaByID[id]) > 0 ? nil : id
+        }
         let next = nativeAudioFallbackIDs.contains(id)
             ? nil : naturalID.flatMap { nativeAudioFallbackIDs.contains($0) ? nil : $0 }
         continuousAudio.follow(from: id, to: next)
@@ -2665,6 +2726,7 @@ final class PlaybackService: NSObject {
             continuousPiP.updatePlayback(positionSeconds: position, durationSeconds: clock.duration,
                 isPlaying: actuallyPlaying,
                 displayPositionSeconds: actuallyPlaying ? position : nil,
+                displayRate: transportRate,
                 preserveDisplayClock: actuallyPlaying)
             if actuallyPlaying { recoverMissingVideoImages() }
         }
@@ -2794,7 +2856,7 @@ final class PlaybackService: NSObject {
         let host = CMClockGetTime(CMClockGetHostTimeClock())
         continuousPiP.updatePlayback(positionSeconds: position, durationSeconds: clock.duration,
             isPlaying: true, atHostTime: host,
-            displayPositionSeconds: position, displayRate: 1.0,
+            displayPositionSeconds: position, displayRate: transportRate,
             preserveDisplayClock: true)
     }
 
@@ -3587,9 +3649,61 @@ final class PlaybackService: NSObject {
         }
     }
 
+    /// Both saved and streaming video already have a synchronized AVPlayerItem.
+    /// Use its audio during variable-rate playback so there is one clock at 2×.
+    /// A saved clip returns to the gapless PCM path on the next selection.
+    func beginFastForward(for mediaID: String) -> UUID? {
+        let request = generation
+        guard speedHold == nil, !audioOnly, videoAllowed, intent.canPlay, !isLoading,
+              queue.currentID == mediaID, readyGeneration == request, nativeSeekTicket == nil,
+              pendingAudioSeek == nil, syncingVideoGeneration != request,
+              let item = observedItem, player.currentItem === item, item.status == .readyToPlay,
+              player.rate > 0 else { return nil }
+        if !usesNativeAudio {
+            guard continuousAudio.selectedID == mediaID,
+                  !continuousAudio.isSelectionPending(in: continuousAudio.snapshot),
+                  enableNativeItemAudio(on: item, request: request) else { return nil }
+            transferInitialClockBinding(retainActivation: false)
+            continuousAudio.clearSelection()
+            setNativeAudioOwner(true)
+        }
+        guard generation == request, observedItem === item, player.currentItem === item,
+              intent.canPlay, usesNativeAudio, videoAllowed else { return nil }
+        let token = UUID()
+        speedHold = token
+        applyTransportRate()
+        return token
+    }
+
+    func endFastForward(_ token: UUID) {
+        guard speedHold == token else { return }
+        cancelFastForward()
+    }
+
+    private func cancelFastForward(resumeNormalRate: Bool = true) {
+        guard speedHold != nil else { return }
+        speedHold = nil
+        if resumeNormalRate && intent.canPlay { applyTransportRate() }
+    }
+
+    private func applyTransportRate() {
+        guard usesNativeAudio, let item = observedItem, player.currentItem === item,
+              nativeSeekTicket == nil, intent.canPlay else { return }
+        let position = item.currentTime().seconds
+        guard position.isFinite else { return }
+        let request = generation, rate = transportRate
+        player.rate = rate
+        guard request == generation, observedItem === item, intent.canPlay, rate == transportRate else { return }
+        clock.sample(position: position)
+        continuousPiP.updatePlayback(positionSeconds: position, durationSeconds: clock.duration,
+            isPlaying: true, displayPositionSeconds: position, displayRate: rate)
+        updateNowPlaying()
+    }
+
     func setAudioOnly(_ enabled: Bool) { audioOnly = enabled }
 
     func setPlayerSurfaceVisible(_ visible: Bool) {
+        if !visible { cancelFastForward() }
         _ = applyPresentation(presentationPolicy.setPlayerSurfaceVisible(visible))
     }
 
@@ -3628,7 +3742,9 @@ final class PlaybackService: NSObject {
     }
 
     private func configureAudio() {
-        do { try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers]) }
+        // iOS only makes a nonmixable session the primary Now Playing app.
+        // Keep the existing mixing preference while watching regular video.
+        do { try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: audioOnly ? [] : [.mixWithOthers]) }
         catch { message = "Background audio could not be configured." }
     }
     @discardableResult private func activateAudio() -> Bool {
@@ -3721,6 +3837,7 @@ final class PlaybackService: NSObject {
     }
 
     func handleInterruption(began: Bool, shouldResume: Bool = false) {
+        if began { cancelFastForward(resumeNormalRate: false) }
         let command = beginAudioCommand()
         recordPlaybackEvent(began ? "interruptionBegan" : (shouldResume ? "interruptionEndedResumeAllowed" : "interruptionEndedNoResume"))
         if began {
@@ -3798,15 +3915,14 @@ final class PlaybackService: NSObject {
         recordDiagnostic(.pipStateChanged)
     }
 
-    /// System PiP arrows select visits; interval size never becomes a media seek.
+    /// Keep PiP completion tied to the seek or navigation it requested.
     func handlePiPSkip(_ seconds: Double, completion: @escaping () -> Void) {
         guard seconds.isFinite, seconds != 0, current != nil else { completion(); return }
         let token = UUID()
         pipRequestToken = token
         completePiPSkip()
         guard pipRequestToken == token else { completion(); return }
-        let playing = wantsToPlay
-        if seconds > 0 { next(autoplay: playing) } else { previous(autoplay: playing) }
+        skip(forward: seconds > 0)
         guard pipRequestToken == token else { completion(); return }
         pipSkipCompletion = completion
         pipNavigationGeneration = generation
@@ -3948,7 +4064,9 @@ final class PlaybackService: NSObject {
                         self.continuousPiP.updatePlayback(positionSeconds: position, durationSeconds: self.clock.duration,
                             isPlaying: playing,
                             displayPositionSeconds: playing ? position : nil,
+                            displayRate: self.transportRate,
                             preserveDisplayClock: playing)
+                        self.updateNowPlaying()
                     }
                 }
                 self.recordPlaybackEvent(self.player.timeControlStatus == .playing ? "playing" : "waitingOrPaused")
@@ -3959,6 +4077,7 @@ final class PlaybackService: NSObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.backgroundedAt = Date()
+                self.cancelFastForward()
                 self.applyPresentation(self.presentationPolicy.applicationDidEnterBackground())
                 self.recordDiagnostic(.appBackgrounded)
                 // Reclaim non-essential video/cache RAM under iOS's strict background Jetsam limit.
@@ -4069,22 +4188,59 @@ final class PlaybackService: NSObject {
         bind(commands.playCommand) { $0.play() }; bind(commands.pauseCommand) { $0.pause() }
         bind(commands.togglePlayPauseCommand) { $0.toggle() }; bind(commands.nextTrackCommand) { $0.next() }
         bind(commands.previousTrackCommand) { $0.previous() }
+        commands.skipBackwardCommand.preferredIntervals = [10]
+        commands.skipForwardCommand.preferredIntervals = [10]
+        bind(commands.skipBackwardCommand) { $0.skip(forward: false) }
+        bind(commands.skipForwardCommand) { $0.skip(forward: true) }
         commands.changePlaybackPositionCommand.isEnabled = true
         let target = commands.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let self, let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            Task { @MainActor in self.seek(event.positionTime) }; return .success
+            let seconds = event.positionTime
+            Task { @MainActor in self.seekElapsed(seconds) }; return .success
         }
         remoteTargets.append((commands.changePlaybackPositionCommand, target))
+    }
+
+    private func prepareNowPlayingArtwork(_ item: MediaRecord) {
+        guard artworkMediaID != item.id else { return }
+        artworkMediaID = item.id
+        artworkTask?.cancel()
+        let size = CGSize(width: 240, height: 240)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let cover = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            UIColor(red: 0.035, green: 0.16, blue: 0.19, alpha: 1).setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            let symbol = item.isElevitalityLesson ? "books.vertical.fill" : "waveform"
+            UIImage(systemName: symbol)?.withTintColor(.systemCyan, renderingMode: .alwaysOriginal)
+                .draw(in: CGRect(x: 56, y: 56, width: 128, height: 128))
+        }
+        nowPlayingArtwork = MPMediaItemArtwork(boundsSize: size) { _ in cover }
+        guard let artworkStore, item.artwork != nil else { return }
+        artworkTask = Task { [weak self] in
+            guard let image = await artworkStore.image(for: item), !Task.isCancelled,
+                  let self, self.current?.id == item.id, self.artworkMediaID == item.id else { return }
+            self.nowPlayingArtwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+            self.updateNowPlaying()
+        }
     }
 
     private func updateNowPlaying() {
         lastNowPlayingUpdate = Date()
         guard let item = current else { MPNowPlayingInfoCenter.default().nowPlayingInfo = nil; return }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+        if isAudioOnly { prepareNowPlayingArtwork(item) }
+        let range = playbackRange
+        var info: [String: Any] = [
             MPMediaItemPropertyTitle: item.title, MPMediaItemPropertyArtist: item.creator,
-            MPMediaItemPropertyPlaybackDuration: clock.duration, MPNowPlayingInfoPropertyElapsedPlaybackTime: clock.position,
-            MPNowPlayingInfoPropertyPlaybackRate: intent.canPlay ? 1.0 : 0.0,
+            MPMediaItemPropertyPlaybackDuration: range.duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: range.elapsed(at: clock.position),
+            MPNowPlayingInfoPropertyPlaybackRate: intent.canPlay && !isLoading ? Double(transportRate) : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyIsLiveStream: false,
+            MPNowPlayingInfoPropertyExternalContentIdentifier: item.id,
             MPNowPlayingInfoPropertyMediaType: (isAudioOnly ? MPNowPlayingInfoMediaType.audio : .video).rawValue
         ]
+        if isAudioOnly, let art = nowPlayingArtwork { info[MPMediaItemPropertyArtwork] = art }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 }

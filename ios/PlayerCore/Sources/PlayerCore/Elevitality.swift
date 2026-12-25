@@ -16,8 +16,54 @@ public enum Elevitality {
     }
 }
 
+/// Private catalog metadata, always tied to the bytes that were analyzed.
+public struct LessonIntro: Codable, Hashable, Sendable {
+    public let sourceSHA256: String
+    public let endSeconds: Double
+
+    public init(sourceSHA256: String, endSeconds: Double) {
+        self.sourceSHA256 = sourceSHA256
+        self.endSeconds = endSeconds
+    }
+}
+
+/// The player and PCM renderer keep absolute source times. The scrubber and
+/// system transport operate in the shorter, user-visible timeline.
+public struct PlaybackRange: Equatable, Sendable {
+    public let start: Double
+    public let duration: Double
+
+    public init(start: Double, duration: Double) {
+        let total = duration.isFinite ? max(0, duration) : 0
+        self.start = (0..<total).contains(start) ? start : 0
+        self.duration = total - self.start
+    }
+
+    public func elapsed(at sourceTime: Double) -> Double {
+        guard sourceTime.isFinite else { return 0 }
+        return min(duration, max(0, sourceTime - start))
+    }
+
+    public func sourceTime(for elapsed: Double) -> Double {
+        guard elapsed.isFinite else { return start }
+        return start + min(duration, max(0, elapsed))
+    }
+
+    public func skipping(forward: Bool, from sourceTime: Double) -> Double {
+        self.sourceTime(for: elapsed(at: sourceTime) + (forward ? 10 : -10))
+    }
+}
+
 public extension MediaRecord {
     var isElevitalityLesson: Bool { id.hasPrefix(Elevitality.lessonPrefix) }
+
+    var lessonStart: Double {
+        guard isElevitalityLesson, status == .ready, kind == .video,
+              let intro = lessonIntro, let asset, intro.sourceSHA256 == asset.sha256,
+              intro.endSeconds > 0, intro.endSeconds <= 120, intro.endSeconds < duration - 1,
+              duration.isFinite else { return 0 }
+        return intro.endSeconds
+    }
 
     // Some series put the date first, others last. Keep the printed day
     // unchanged across time zones, and leave undated lesson names intact.
@@ -75,6 +121,13 @@ public extension LibraryCatalog {
     func elevitalitySnapshot() throws -> LibraryCatalog {
         try LibraryCatalog(libraryID: libraryID, media: media.filter(\.isElevitalityLesson),
                            playlists: elevitalitySections, updatedAt: updatedAt)
+    }
+
+    /// Downloads should still have a previous/next lesson. The tapped lesson
+    /// may itself be streaming while the offline copy finishes.
+    func savedLessonQueue(containing id: String, saved: Set<String>) -> [String] {
+        guard let section = elevitalitySections.first(where: { $0.itemIDs.contains(id) }) else { return [id] }
+        return section.itemIDs.filter { $0 == id || saved.contains($0) }
     }
 
     /// Resolve in syllabus order, de-duplicate, and never enqueue a web-only lesson.

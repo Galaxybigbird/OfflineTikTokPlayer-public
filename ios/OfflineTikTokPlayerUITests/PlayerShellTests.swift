@@ -156,10 +156,14 @@ final class PlayerShellTests: XCTestCase {
         XCTAssertTrue(libraryTab.waitForExistence(timeout: 5), "Exiting clear display must restore the tab bar")
         XCTAssertTrue(clearButton.waitForExistence(timeout: 5))
 
-        // TikTok-style long press on the video opens the action menu with Clear display.
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)).press(forDuration: 0.7)
+        // Holding now changes speed. The explicit options button keeps the full menu reachable.
+        let video = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+        video.press(forDuration: 0.8)
+        XCTAssertFalse(app.buttons["Picture in Picture"].exists)
+        XCTAssertFalse(app.staticTexts["player.fastForward"].exists)
+        app.buttons["player.options"].tap()
         XCTAssertTrue(app.buttons["Picture in Picture"].waitForExistence(timeout: 5),
-                      "Long-pressing the video must open the video options sheet")
+                      "The video options sheet must stay available")
         let sheetClear = app.sheets.buttons["Clear display"].firstMatch
         if sheetClear.exists {
             sheetClear.tap()
@@ -167,14 +171,76 @@ final class PlayerShellTests: XCTestCase {
             let dialogClear = app.buttons.matching(
                 NSPredicate(format: "label == 'Clear display' AND identifier != 'player.clearDisplay'")
             ).firstMatch
-            XCTAssertTrue(dialogClear.waitForExistence(timeout: 3), "Long-press menu must include Clear display")
+            XCTAssertTrue(dialogClear.waitForExistence(timeout: 3), "Video options must include Clear display")
             dialogClear.tap()
         }
-        XCTAssertTrue(exitButton.waitForExistence(timeout: 5), "Selecting Clear display from the long-press menu must enter clear display")
+        XCTAssertTrue(exitButton.waitForExistence(timeout: 5), "Selecting Clear display from video options must enter clear display")
         let tabBarHiddenAgain = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: libraryTab)
         XCTAssertEqual(XCTWaiter.wait(for: [tabBarHiddenAgain], timeout: 5), .completed)
         exitButton.tap()
         XCTAssertTrue(libraryTab.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testAudioControlsAndDoubleTapsOnSavedLessons() async throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let fixture = #"""
+        {"schemaVersion":1,"libraryId":"practice","updatedAt":"2026-01-15T00:00:00Z","media":[
+        {"id":"elevitality:lesson:5551","title":"Practice A","creator":"Teacher","sourceURL":"https://www.elevitality.com/products/elevitality-master-your-mind/categories/55/posts/5551","duration":30,"kind":"video","status":"pending"},
+        {"id":"elevitality:lesson:5552","title":"Practice B","creator":"Teacher","sourceURL":"https://www.elevitality.com/products/elevitality-master-your-mind/categories/55/posts/5552","duration":30,"kind":"video","status":"pending"}],
+        "playlists":[{"id":"elevitality:section:55","name":"Practice series","itemIds":["elevitality:lesson:5551","elevitality:lesson:5552"]}]}
+        """#
+        app.launchEnvironment["COURSE_TEST_CATALOG"] = Data(fixture.utf8).base64EncodedString()
+        app.launchEnvironment["SESSION_TEST_MOVIE_ID"] = UUID().uuidString
+        app.launchEnvironment["SESSION_TEST_MOVIE_DATA"] = try await sessionMovie(title: "Practice").base64EncodedString()
+        app.launch()
+        app.buttons["tab.player"].tap()
+        app.buttons["tab.elevitality"].tap()
+        let audio = app.buttons["elevitality.audioOnly"]
+        XCTAssertTrue(audio.waitForExistence(timeout: 8))
+        audio.tap()
+        let row = app.descendants(matching: .any)["elevitality.section.elevitality:section:55"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.tap()
+        let lesson = app.buttons["elevitality.lesson.elevitality:lesson:5551"]
+        XCTAssertTrue(lesson.waitForExistence(timeout: 8))
+        lesson.tap()
+        let elapsed = app.staticTexts["playback.elapsed"]
+        let playPause = app.buttons["audio.playPause"]
+        XCTAssertTrue(playPause.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.sliders["Playback position"].waitForExistence(timeout: 8))
+        func expectTime(_ expected: Int, file: StaticString = #filePath, line: UInt = #line) {
+            let condition = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                guard elapsed.exists, let value = self.playbackSeconds(elapsed.label) else { return false }
+                return abs(value - expected) <= 1
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [condition], timeout: 6), .completed, file: file, line: line)
+        }
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: app.buttons["audio.forward"])
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 8), .completed)
+        playPause.tap()
+        XCTAssertEqual(playPause.label, "Play")
+        let before = try XCTUnwrap(playbackSeconds(elapsed.label))
+        app.buttons["audio.forward"].tap()
+        expectTime(before + 10)
+        app.buttons["audio.rewind"].tap()
+        expectTime(before)
+        XCTAssertEqual(playPause.label, "Play")
+        app.buttons["audio.next"].tap()
+        XCTAssertTrue(app.staticTexts["audio.title"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts["audio.title"].label, "Practice B")
+        app.buttons["audio.previous"].tap()
+        XCTAssertEqual(app.staticTexts["audio.title"].label, "Practice A")
+        if playPause.label == "Pause" { playPause.tap() }
+        app.buttons["audio.video"].tap()
+        XCTAssertTrue(app.buttons["player.clearDisplay"].waitForExistence(timeout: 8))
+        let origin = try XCTUnwrap(playbackSeconds(elapsed.label))
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.72, dy: 0.42)).doubleTap()
+        expectTime(origin + 10)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.42)).doubleTap()
+        expectTime(origin)
+        XCTAssertTrue(app.images["player.paused"].exists, "Neither double tap should toggle playback")
     }
 
     private func playbackSeconds(_ label: String) -> Int? {

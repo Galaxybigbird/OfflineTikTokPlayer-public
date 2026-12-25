@@ -37,6 +37,17 @@ final class ElevitalityTests: XCTestCase {
         XCTAssertEqual(try LibraryCatalog.decode(JSONEncoder().encode(combined)).elevitalitySections, course.playlists)
     }
 
+    func testDownloadsKeepOtherSavedLessonsInSectionOrder() throws {
+        let a = lesson("101", ready: true), b = lesson("102", ready: true)
+        let c = lesson("103", ready: true), d = lesson("104", ready: true)
+        let course = try LibraryCatalog(libraryID: "lib", media: [a,b,c,d], playlists: [
+            .init(id: "elevitality:section:1", name: "One", itemIDs: [c.id,b.id,a.id]),
+            .init(id: "elevitality:section:2", name: "Two", itemIDs: [d.id])])
+        XCTAssertEqual(course.savedLessonQueue(containing: a.id, saved: [a.id,c.id,d.id]), [c.id,a.id])
+        XCTAssertEqual(course.savedLessonQueue(containing: d.id, saved: [a.id,c.id,d.id]), [d.id])
+        XCTAssertEqual(course.savedLessonQueue(containing: b.id, saved: [a.id,c.id,d.id]), [c.id,b.id,a.id])
+    }
+
     func testDatesAtEitherEndAndUndatedTitlesArePreserved() {
         for name in ["New series | 2026-03-04", "2026-03-04 - New series", "New series - 2026-03-04"] {
             let entry = lesson("101", title: name)
@@ -45,6 +56,39 @@ final class ElevitalityTests: XCTestCase {
         }
         XCTAssertNil(lesson("101").lessonDate)
         XCTAssertEqual(lesson("101").lessonHeading, "A lesson")
+    }
+
+    func testOnlyMatchingLessonRecordingsUseMeasuredIntroTimesAndRetainThemOffline() throws {
+        var item = lesson("201", ready: true)
+        item.duration = 120
+        let sha = try XCTUnwrap(item.asset?.sha256)
+        XCTAssertEqual(item.lessonStart, 0)
+        item.lessonIntro = LessonIntro(sourceSHA256: sha, endSeconds: 43.125)
+        let restored = try LibraryCatalog.decode(JSONEncoder().encode(outline([item])))
+        XCTAssertEqual(restored.media.first?.lessonStart, 43.125)
+        var regular = MediaRecord(id: "tk", title: "Video", duration: 120, status: .ready, asset: item.asset)
+        regular.lessonIntro = item.lessonIntro
+        XCTAssertEqual(regular.lessonStart, 0)
+        for value in [Double.nan, .infinity, -1, 0, 119.5, 121] {
+            item.lessonIntro = LessonIntro(sourceSHA256: sha, endSeconds: value)
+            XCTAssertEqual(item.lessonStart, 0)
+        }
+        item.lessonIntro = LessonIntro(sourceSHA256: String(repeating: "b", count: 64), endSeconds: 20)
+        XCTAssertEqual(item.lessonStart, 0)
+    }
+
+    func testTimedSeeksUseTheVisibleClockAndNeverChangeLesson() {
+        let timeline = PlaybackRange(start: 44, duration: 124)
+        XCTAssertEqual(timeline.duration, 80)
+        XCTAssertEqual(timeline.elapsed(at: 49), 5)
+        XCTAssertEqual(timeline.sourceTime(for: 0), 44)
+        XCTAssertEqual(timeline.sourceTime(for: 30), 74)
+        XCTAssertEqual(timeline.sourceTime(for: 99), 124)
+        XCTAssertEqual(timeline.skipping(forward: true, from: 55), 65)
+        XCTAssertEqual(timeline.skipping(forward: false, from: 55), 45)
+        XCTAssertEqual(timeline.skipping(forward: false, from: 45), 44)
+        XCTAssertEqual(timeline.skipping(forward: true, from: 122), 124)
+        XCTAssertEqual(PlaybackRange(start: 0, duration: 30).skipping(forward: true, from: 10), 20)
     }
 
     func testRejectsForeignLibrariesCredentialsMismatchedLinksAndNonCourseRows() throws {

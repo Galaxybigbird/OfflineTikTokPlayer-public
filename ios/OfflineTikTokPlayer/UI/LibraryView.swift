@@ -90,16 +90,7 @@ struct LibraryView: View {
             .refreshable { await app.library.refresh(checkTikTok: true) }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button { app.playback.setAudioOnly(!app.playback.isAudioOnly) } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "headphones")
-                            Text(app.playback.isAudioOnly ? "Audio On" : "Audio")
-                        }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(app.playback.isAudioOnly ? Color.cyan : Color.primary)
-                    }
-                    .accessibilityLabel("Audio only, \(app.playback.isAudioOnly ? "On" : "Off")")
-                    .accessibilityIdentifier("library.audioOnly")
+                    AudioModeButton(identifier: "library.audioOnly")
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Menu {
@@ -719,10 +710,13 @@ struct MediaRow: View {
         HStack(spacing: 12) {
             Button {
                 guard playable else { app.alert = "This post does not have an archived video yet. Its place in your playlist is preserved."; return }
-                if itemIDs != nil, !saved, !app.network.isConnected { app.alert = "Connect to the internet to play this video."; return }
+                let savedLesson = source == .downloads && item.isElevitalityLesson
+                let orderedIDs = savedLesson
+                    ? app.library.catalog.savedLessonQueue(containing: item.id, saved: app.downloads.readyIDs) : itemIDs
+                if orderedIDs != nil, !saved, !app.network.isConnected { app.alert = "Connect to the internet to play this video."; return }
                 if playlistIDs.count == 1 { app.personal.recordPlayedPlaylist(playlistIDs[0]) }
-                app.playback.start(playlistIDs: playlistIDs, at: item.id, shuffle: app.playback.queue.isShuffled,
-                                   within: itemIDs, source: source)
+                app.playback.start(playlistIDs: playlistIDs, at: item.id, shuffle: !savedLesson && app.playback.queue.isShuffled,
+                                   within: orderedIDs, source: source)
                 if !app.playback.isAudioOnly { app.tab = .player }
             } label: {
                 HStack(spacing: 12) {

@@ -8,7 +8,7 @@ import PlayerCore
 @MainActor
 final class PhonePlaybackReliabilityTests: XCTestCase {
     /// Exercise the same public catalog wire format and saved-media lookup as the app.
-    private func courseService(_ fixture: SelectionVideoFixture) async throws -> PlaybackService {
+    private func courseService(_ fixture: SelectionVideoFixture, stream: Bool = false) async throws -> PlaybackService {
         var lessons: [MediaRecord] = []
         for (index, sourceID) in fixture.ids.enumerated() {
             let id = "elevitality:lesson:\(index + 1)"
@@ -24,12 +24,70 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         try fixture.library.install(LibraryCatalog(libraryID: "local:practice", media: lessons, playlists: [
             PlaylistRecord(id: fixture.playlist, name: "Practice", itemIDs: lessons.map(\.id))
         ]))
-        let service = fixture.service()
+        let service: PlaybackService
+        if stream {
+            let url = try XCTUnwrap(fixture.savedURLs[fixture.aID])
+            for lesson in lessons { fixture.downloads.remove(lesson.id) }
+            let cache = try PlaybackMediaCache(directory: fixture.temporary.appendingPathComponent("uncached"), byteLimit: 1) { _ in
+                throw CatalogError.invalid("No full-file cache")
+            }
+            service = fixture.own(PlaybackService(library: fixture.library, downloads: fixture.downloads,
+                cloud: fixture.cloud, bookmarkURL: fixture.bookmark, activateSession: {}, mediaCache: cache,
+                resolveRemote: { _ in url }))
+        } else {
+            service = fixture.service()
+        }
         service.setRepeatMode(.one)
         service.setAudioOnly(true)
         service.start(playlistIDs: [fixture.playlist], at: lessons[0].id)
-        try await until { !service.isLoading && service.clock.position > 0.08 }
+        try await until { !service.isLoading && service.clock.position > 0.08 &&
+            (stream ? service.player.rate > 0 : service.audioSnapshot.frame > 3_840) }
         return service
+    }
+
+    func testStreamedLessonUsesTrimOnStartAndRepeatAndSupportsFullRecording() async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        let service = try await courseService(fixture, stream: true)
+        defer { service.pause(); service.skipLessonIntros = true }
+        let movie = try XCTUnwrap(service.player.currentItem)
+        XCTAssertGreaterThanOrEqual(movie.currentTime().seconds, 4.2)
+        service.setAudioOnly(false)
+        try await until { service.player.rate > 0 }
+        let hold = try XCTUnwrap(service.beginFastForward(for: "elevitality:lesson:1"))
+        XCTAssertEqual(service.player.rate, 2)
+        service.setAudioOnly(true)
+        service.endFastForward(hold)
+        XCTAssertEqual(service.player.rate, 1)
+        service.seek(29.55)
+        try await until { service.clock.position >= 4.2 && service.clock.position < 7 && service.player.rate > 0 }
+        XCTAssertEqual(service.queue.currentID, "elevitality:lesson:1")
+        service.pause()
+        service.skipLessonIntros = false
+        service.seekElapsed(0)
+        try await until { (service.player.currentItem?.currentTime().seconds ?? 100) < 0.1 }
+        XCTAssertFalse(service.wantsToPlay)
+        service.skipLessonIntros = true
+        try await until { abs((service.player.currentItem?.currentTime().seconds ?? 0) - 4.25) < 0.1 }
+        XCTAssertFalse(service.wantsToPlay)
+    }
+
+    func testDownloadedLessonRepeatsAtMeasuredStartAndAudioSkipsStayOnCurrentTrack() async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        let service = try await courseService(fixture)
+        defer { service.pause() }
+        service.seek(29.55)
+        try await until { service.clock.position >= 4.2 && service.clock.position < 7 &&
+            service.audioSnapshot.frame >= 204_000 && service.audioSnapshot.frame < 336_000 }
+        service.pause()
+        let before = service.clock.position
+        service.skip(forward: true)
+        XCTAssertEqual(service.clock.position, before + 10, accuracy: 0.1)
+        service.skip(forward: false)
+        XCTAssertEqual(service.clock.position, before, accuracy: 0.1)
+        XCTAssertFalse(service.wantsToPlay)
+        XCTAssertEqual(service.queue.currentID, "elevitality:lesson:1")
     }
 
     func testAudioModeClaimsNowPlayingAndAdvertisesLessonTransport() async throws {
@@ -82,6 +140,61 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         XCTAssertEqual(service.queue.currentID, first)
         XCTAssertGreaterThanOrEqual(service.clock.position, 4.2)
         service.pause()
+    }
+
+    func testHoldChangesActualMovieRateAndCannotLeakToPauseOrNextClip() async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        let service = fixture.service()
+        service.start(playlistIDs: [fixture.playlist], at: fixture.aID)
+        try await until { !service.isLoading && service.player.rate > 0 && service.clock.position > 0.3 }
+        let movie = try XCTUnwrap(service.player.currentItem)
+        let first = try XCTUnwrap(service.beginFastForward(for: fixture.aID))
+        try await until { service.player.rate == 2 && service.player.timeControlStatus == .playing }
+        XCTAssertFalse(service.player.isMuted)
+        let start = movie.currentTime().seconds, wall = CACurrentMediaTime()
+        try await Task.sleep(for: .milliseconds(650))
+        XCTAssertGreaterThan((movie.currentTime().seconds - start) / (CACurrentMediaTime() - wall), 1.55)
+        service.endFastForward(first)
+        XCTAssertEqual(service.player.rate, 1)
+        XCTAssertTrue(service.player.currentItem === movie)
+        let second = try XCTUnwrap(service.beginFastForward(for: fixture.aID))
+        service.endFastForward(first)
+        XCTAssertEqual(service.player.rate, 2, "An old gesture cannot release the new hold")
+        service.pause()
+        service.endFastForward(second)
+        XCTAssertFalse(service.isFastForwarding)
+        XCTAssertEqual(service.player.rate, 0)
+        XCTAssertNil(service.beginFastForward(for: fixture.aID))
+        service.play()
+        try await until { service.player.rate == 1 }
+        let third = try XCTUnwrap(service.beginFastForward(for: fixture.aID))
+        service.next()
+        try await until { !service.isLoading && service.player.rate > 0 && service.clock.position > 0.2 }
+        service.endFastForward(third)
+        XCTAssertEqual(service.queue.currentID, fixture.bID)
+        XCTAssertFalse(service.isFastForwarding)
+        XCTAssertLessThan(service.player.rate, 1.25)
+        service.pause()
+    }
+
+    func testRegularSkipNavigatesButDoubleTapSeeksInPlace() async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        let service = fixture.service()
+        service.start(playlistIDs: [fixture.playlist], at: fixture.aID)
+        try await until { !service.isLoading && service.clock.position > 0.1 }
+        service.pause()
+        let before = service.clock.position
+        service.seekTenSeconds(forward: true)
+        XCTAssertEqual(service.clock.position, before + 10, accuracy: 0.1)
+        XCTAssertEqual(service.queue.currentID, fixture.aID)
+        service.setAudioOnly(true)
+        service.skip(forward: true)
+        try await until { service.queue.currentID == fixture.bID && !service.isLoading }
+        service.skip(forward: false)
+        try await until { service.queue.currentID == fixture.aID && !service.isLoading }
+        XCTAssertFalse(service.wantsToPlay)
     }
 
     func testNativePlayableSavedVideoSurvivesPCMPreparationRejection() async throws {

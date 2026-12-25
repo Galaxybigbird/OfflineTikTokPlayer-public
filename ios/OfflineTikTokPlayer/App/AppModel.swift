@@ -60,6 +60,7 @@ final class AppModel {
         self.downloads = downloads; self.library = library
         playback = PlaybackService(library: library, downloads: downloads, cloud: cloud, defaultRepeatMode: .one)
         artwork = ArtworkStore(cloud: cloud)
+        playback.artworkStore = artwork
         playback.requestPlayerUI = { [weak self] in self?.tab = .player }
         playback.didPlayMedia = { [weak self] id in self?.personal.recordPlayed(id) }
         playback.onMemoryTrimRequested = { [weak self] in
@@ -85,7 +86,13 @@ final class AppModel {
                 defer { try? FileManager.default.removeItem(at: url) }
                 do {
                     try movie.write(to: url, options: .atomic)
-                    try await library.importVideo(url, downloads: downloads)
+                    if environment["COURSE_TEST_CATALOG"] != nil {
+                        for lesson in library.catalog.media where lesson.isElevitalityLesson && lesson.status == .pending {
+                            _ = try await downloads.importLocal(url, mediaID: lesson.id)
+                        }
+                    } else {
+                        try await library.importVideo(url, downloads: downloads)
+                    }
                 } catch { self.alert = error.localizedDescription }
             }
         }

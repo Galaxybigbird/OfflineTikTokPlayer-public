@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import PlayerCore
 
 struct RootView: View {
     @Environment(AppModel.self) private var app
@@ -16,7 +17,7 @@ struct RootView: View {
                 case .downloads: DownloadsView()
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            if app.tab != .player, app.playback.current != nil { MiniPlayer() }
+            if app.tab != .player, app.playback.current != nil || app.playback.isAudioOnly { MiniPlayer() }
             if !app.isClearDisplayActive {
                 HStack {
                     tab(.player, icon: "play.rectangle.fill")
@@ -54,6 +55,13 @@ struct RootView: View {
         } message: { Text(app.alert ?? "") }
         .onAppear {
             app.playback.setPlayerSurfaceVisible(app.tab == .player)
+        }
+        .onChange(of: app.playback.isAudioOnly) { _, enabled in
+            guard enabled else { return }
+            app.sheet = nil
+            if app.tab == .player {
+                app.tab = app.playback.current?.isElevitalityLesson == true ? .elevitality : .library
+            }
         }
         .onChange(of: app.playback.message) { _, message in if let message { app.alert = message; app.playback.message = nil } }
         .onChange(of: app.tab) { _, tab in

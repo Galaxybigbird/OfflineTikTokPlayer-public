@@ -25,7 +25,7 @@ struct DownloadsView: View {
                     if let record = app.downloads.records[id] {
                     VStack(alignment: .leading, spacing: 8) {
                         if let item = app.library.catalog.mediaByID[record.mediaID] {
-                            MediaRow(item: item, playlistIDs: [], itemIDs: item.isElevitalityLesson ? [item.id] : nil,
+                            MediaRow(item: item, playlistIDs: [],
                                      source: item.isElevitalityLesson ? .downloads : nil)
                         } else { Text(record.mediaID).font(.subheadline) }
                         if !record.isReady {
@@ -48,7 +48,10 @@ struct DownloadsView: View {
                 if let message = app.downloads.message { Section { Text(message).font(.footnote).foregroundStyle(.secondary) } }
             }
             .navigationTitle("Downloads")
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button { app.sheet = .settings } label: { Image(systemName: "gearshape") }.accessibilityLabel("Settings") } }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { AudioModeButton(identifier: "downloads.audioOnly") }
+                ToolbarItem(placement: .topBarTrailing) { Button { app.sheet = .settings } label: { Image(systemName: "gearshape") }.accessibilityLabel("Settings") }
+            }
         }
     }
 }

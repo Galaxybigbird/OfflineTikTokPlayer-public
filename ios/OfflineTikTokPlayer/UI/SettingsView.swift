@@ -56,7 +56,10 @@ struct SettingsView: View {
                     Toggle("Audio only", isOn: $playback.audioOnly)
                     Text("Keeps the current audio position while video is hidden. Turn off to restore video. A camera or call can still interrupt audio when iOS requires it.")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text("Audio keeps playing when you lock your phone. Your queue and position return paused when you reopen the app.")
+                    Text("Audio keeps playing when you lock your phone. Use Now Playing to pause, resume or scrub.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle("Skip matching lesson intros", isOn: $playback.skipLessonIntros)
+                    Text("Applies to measured Elevitality openings only. Turn this off and rewind to hear the full recording.")
                         .font(.caption).foregroundStyle(.secondary)
                     DisclosureGroup("Playback diagnostics") {
                         Button("Prepare local report") { diagnosticsURL = playback.exportPlaybackDiagnostics() }

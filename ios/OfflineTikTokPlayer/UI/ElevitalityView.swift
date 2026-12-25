@@ -66,6 +66,9 @@ struct ElevitalityView: View {
                 }
             }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    AudioModeButton(identifier: "elevitality.audioOnly")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { app.sheet = .settings } label: { Image(systemName: "gearshape") }
                         .accessibilityLabel("Settings")
@@ -169,6 +172,9 @@ private struct CourseLessons: View {
         .searchable(text: $query, prompt: "Find a date or lesson")
         .refreshable { await app.library.refresh() }
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                AudioModeButton(identifier: "lesson.audioOnly", compact: true)
+            }
             if !eligible.isEmpty || selecting {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(selecting ? "Done" : "Select") {

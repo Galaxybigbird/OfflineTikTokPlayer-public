@@ -48,6 +48,7 @@ public struct MediaRecord: Codable, Hashable, Identifiable, Sendable {
     public var artwork: AssetReference?
     public var audioLoudness: AudioLoudness?
     public var streamEnhancement: StreamEnhancement?
+    public var lessonIntro: LessonIntro?
     public var normalizationGainDB: Double? { audioLoudness?.normalizationGainDB(for: asset) }
     public var preferredStream: AssetReference? {
         streamEnhancement.flatMap { $0.matches(asset) ? $0.asset : nil } ?? asset
