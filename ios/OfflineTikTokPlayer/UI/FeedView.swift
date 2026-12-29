@@ -451,36 +451,147 @@ private struct PlaybackTouches: UIViewRepresentable {
     }
 }
 
+/// Keep the thumb under direct touch control. A SwiftUI binding can still have
+/// the previous sample when the editing-ended callback arrives.
+private struct LessonPositionSlider: UIViewRepresentable {
+    let fraction: Double
+    let enabled: Bool
+    let move: (Double, Bool) -> Void
+    let step: (Double) -> Void
+
+    final class Control: UISlider {
+        var move: ((Double, Bool) -> Void)?
+        var step: ((Double) -> Void)?
+        private var anchor: (finger: Double, position: Double)?
+        var dragging: Bool { anchor != nil }
+
+        private func fraction(at touch: UITouch) -> Double {
+            let x = (touch.location(in: self).x - bounds.minX) / max(1, bounds.width)
+            let f = Double(min(1, max(0, x)))
+            return effectiveUserInterfaceLayoutDirection == .rightToLeft ? 1 - f : f
+        }
+
+        override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            guard isEnabled else { return false }
+            let x = fraction(at: touch)
+            // Grabbing the thumb off-center must not move a long lesson by
+            // minutes. A touch elsewhere on the track seeks there directly.
+            let thumb = thumbRect(forBounds: bounds, trackRect: trackRect(forBounds: bounds), value: value)
+            let onThumb = (thumb.minX...thumb.maxX).contains(touch.location(in: self).x)
+            anchor = (x, onThumb ? Double(value) : x)
+            isHighlighted = true
+            update(at: touch, final: false)
+            return true
+        }
+
+        override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            guard dragging else { return false }
+            update(at: touch, final: false)
+            return true
+        }
+
+        override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
+            update(at: touch, final: true)
+        }
+
+        override func cancelTracking(with event: UIEvent?) {
+            update(at: nil, final: true)
+        }
+
+        private func update(at touch: UITouch?, final: Bool) {
+            guard let anchor else { return }
+            var target = Double(value)
+            if let touch {
+                let x = fraction(at: touch)
+                // Map both sides of the grab point to the full remaining track,
+                // so the first and last frames are reachable from any start.
+                if x < anchor.finger {
+                    target = anchor.position * x / anchor.finger
+                } else if x > anchor.finger {
+                    target = anchor.position + (1 - anchor.position) * (x - anchor.finger) / (1 - anchor.finger)
+                } else {
+                    target = anchor.position
+                }
+            }
+            value = Float(target)
+            if final { self.anchor = nil; isHighlighted = false }
+            move?(target, final)
+        }
+
+        @objc func externalChange() {
+            if !dragging && isEnabled { move?(Double(value), true) }
+        }
+        override func accessibilityIncrement() { if isEnabled { step?(5) } }
+        override func accessibilityDecrement() { if isEnabled { step?(-5) } }
+    }
+
+    func makeUIView(context: Context) -> Control {
+        let slider = Control(frame: .zero)
+        slider.accessibilityLabel = "Playback position"
+        slider.minimumTrackTintColor = .white
+        slider.maximumTrackTintColor = .white.withAlphaComponent(0.3)
+        slider.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        slider.addTarget(slider, action: #selector(Control.externalChange), for: .valueChanged)
+        return slider
+    }
+
+    func updateUIView(_ slider: Control, context: Context) {
+        slider.move = enabled ? move : nil
+        slider.step = enabled ? step : nil
+        slider.isEnabled = enabled
+        if !slider.dragging { slider.value = Float(fraction) }
+    }
+
+    static func dismantleUIView(_ slider: Control, coordinator: ()) {
+        slider.move = nil
+        slider.step = nil
+    }
+}
+
 struct SeekBar: View {
     let playback: PlaybackService
     let mediaID: String
     var showRemaining = false
     @State private var scrub = PlaybackScrub()
-    @State private var isScrubbing = false
     private var elapsed: Double { playback.playbackRange.elapsed(at: playback.clock.position) }
     private var duration: Double { playback.playbackRange.duration }
     private var displayedPosition: Double { min(max(0, scrub.position ?? elapsed), max(1, duration)) }
     var body: some View {
         VStack(spacing: 0) {
-            Slider(value: Binding(get: { displayedPosition }, set: { value in
-                scrub.update(value, mediaID: mediaID)
-                if isScrubbing { playback.previewLessonSeekElapsed(value, mediaID: mediaID) }
-            }),
-                   in: 0...max(1, duration)) { editing in
-                isScrubbing = editing
-                if editing { scrub.begin(mediaID: mediaID, position: elapsed) }
-                else if let value = scrub.finish(mediaID: playback.queue.currentID ?? ""), playback.queue.currentID == mediaID {
-                    playback.seekElapsed(value)
-                }
-            }.tint(.white).disabled(playback.isLoading || duration <= 0).accessibilityLabel("Playback position")
-                .accessibilityAdjustableAction { direction in
-                    guard playback.queue.currentID == mediaID else { return }
-                    switch direction {
-                    case .increment: playback.seekElapsed(elapsed + 5)
-                    case .decrement: playback.seekElapsed(elapsed - 5)
-                    @unknown default: break
+            if mediaID.hasPrefix(Elevitality.lessonPrefix) {
+                LessonPositionSlider(fraction: duration > 0 ? displayedPosition / duration : 0,
+                                     enabled: !playback.isLoading && duration > 0,
+                                     move: { fraction, final in
+                    guard playback.queue.currentID == mediaID, !playback.isLoading else { return }
+                    let seconds = fraction * duration
+                    if final {
+                        resetScrub()
+                        playback.seekElapsed(seconds)
+                    } else {
+                        scrub.update(seconds, mediaID: mediaID)
+                        playback.previewLessonSeekElapsed(seconds, mediaID: mediaID)
                     }
-                }
+                }, step: { delta in
+                    guard playback.queue.currentID == mediaID else { return }
+                    playback.seekElapsed(elapsed + delta)
+                }).frame(maxWidth: .infinity).frame(height: 40)
+            } else {
+                Slider(value: Binding(get: { displayedPosition }, set: { scrub.update($0, mediaID: mediaID) }),
+                       in: 0...max(1, duration)) { editing in
+                    if editing { scrub.begin(mediaID: mediaID, position: elapsed) }
+                    else if let value = scrub.finish(mediaID: playback.queue.currentID ?? ""), playback.queue.currentID == mediaID {
+                        playback.seekElapsed(value)
+                    }
+                }.tint(.white).disabled(playback.isLoading || duration <= 0).accessibilityLabel("Playback position")
+                    .accessibilityAdjustableAction { direction in
+                        guard playback.queue.currentID == mediaID else { return }
+                        switch direction {
+                        case .increment: playback.seekElapsed(elapsed + 5)
+                        case .decrement: playback.seekElapsed(elapsed - 5)
+                        @unknown default: break
+                        }
+                    }
+            }
             HStack {
                 Text(time(displayedPosition)).accessibilityIdentifier("playback.elapsed")
                 Spacer()
@@ -496,7 +607,6 @@ struct SeekBar: View {
     }
     private func resetScrub() {
         scrub = PlaybackScrub()
-        isScrubbing = false
     }
     private func time(_ seconds: Double) -> String {
         let clamped = seconds.isFinite ? min(max(0, seconds), Double(Int.max / 2)) : 0

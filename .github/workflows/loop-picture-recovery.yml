@@ -292,6 +292,7 @@ jobs:
             "$phone_rel/testKnownNativeSourceCannotBePreparedAgainByRepeatOneWarmup" || gate_status=1
           run_checked LibraryShellUI \
             "$shell/testAudioControlsAndDoubleTapsOnSavedLessons" \
+            "$shell/testRepeatedLessonDragsLandOnReleaseAndStayPaused" \
             "$shell/testCourseSectionsAndOfflineSelectionKeepWebLessonsOutOfDownloads" \
             "$shell/testLibraryAndPlaybackSettingsAreReachable" \
             "$shell/testPersonalPlaylistPersistsAndActivityHasSeparateDestinations" \

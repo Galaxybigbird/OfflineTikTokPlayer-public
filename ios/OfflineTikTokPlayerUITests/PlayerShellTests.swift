@@ -182,7 +182,7 @@ final class PlayerShellTests: XCTestCase {
     }
 
     @MainActor
-    func testAudioControlsAndDoubleTapsOnSavedLessons() async throws {
+    private func launchPausedLesson() async throws -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         let fixture = #"""
@@ -206,21 +206,67 @@ final class PlayerShellTests: XCTestCase {
         let lesson = app.buttons["elevitality.lesson.elevitality:lesson:5551"]
         XCTAssertTrue(lesson.waitForExistence(timeout: 8))
         lesson.tap()
-        let elapsed = app.staticTexts["playback.elapsed"]
         let playPause = app.buttons["audio.playPause"]
         XCTAssertTrue(playPause.waitForExistence(timeout: 8))
         XCTAssertTrue(app.sliders["Playback position"].waitForExistence(timeout: 8))
-        func expectTime(_ expected: Int, file: StaticString = #filePath, line: UInt = #line) {
-            let condition = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                guard elapsed.exists, let value = self.playbackSeconds(elapsed.label) else { return false }
-                return abs(value - expected) <= 1
-            }, object: nil)
-            XCTAssertEqual(XCTWaiter.wait(for: [condition], timeout: 6), .completed, file: file, line: line)
-        }
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: app.buttons["audio.forward"])
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 8), .completed)
         playPause.tap()
         XCTAssertEqual(playPause.label, "Play")
+        return app
+    }
+
+    @MainActor
+    private func expectLessonTime(_ elapsed: XCUIElement, _ expected: Int,
+                                  file: StaticString = #filePath, line: UInt = #line) {
+        let condition = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            guard elapsed.exists, let value = self.playbackSeconds(elapsed.label) else { return false }
+            return abs(value - expected) <= 1
+        }, object: nil)
+        let result = XCTWaiter.wait(for: [condition], timeout: 6)
+        XCTAssertEqual(result, .completed, "Expected \(expected)s, got \(elapsed.exists ? elapsed.label : "no timestamp")",
+                       file: file, line: line)
+    }
+
+    @MainActor
+    func testRepeatedLessonDragsLandOnReleaseAndStayPaused() async throws {
+        let app = try await launchPausedLesson()
+        let elapsed = app.staticTexts["playback.elapsed"]
+        let slider = app.sliders["Playback position"]
+        func drag(_ start: CGFloat, _ end: CGFloat, to expected: Int,
+                  file: StaticString = #filePath, line: UInt = #line) {
+            let finger = slider.coordinate(withNormalizedOffset: CGVector(dx: start, dy: 0.5))
+            let destination = slider.coordinate(withNormalizedOffset: CGVector(dx: end, dy: 0.5))
+            finger.press(forDuration: 0.05, thenDragTo: destination)
+            expectLessonTime(elapsed, expected, file: file, line: line)
+        }
+        slider.adjust(toNormalizedSliderPosition: 0.5)
+        expectLessonTime(elapsed, 15)
+        drag(0.5, 0.2, to: 6)
+        drag(0.2, 0.8, to: 24)
+        XCTAssertEqual(app.buttons["audio.playPause"].label, "Play")
+        app.buttons["audio.video"].tap()
+        XCTAssertTrue(app.buttons["player.clearDisplay"].waitForExistence(timeout: 8))
+        XCTAssertTrue(slider.waitForExistence(timeout: 5))
+        expectLessonTime(elapsed, 24)
+        drag(0.8, 0.3, to: 9)
+        drag(0.3, 0.7, to: 21)
+        drag(0.7, 0.2, to: 6)
+        XCTAssertTrue(app.images["player.paused"].exists)
+        app.buttons["player.audioOnly"].tap()
+        XCTAssertTrue(app.buttons["audio.rewind"].waitForExistence(timeout: 8))
+        XCTAssertEqual(app.buttons["audio.playPause"].label, "Play")
+        expectLessonTime(elapsed, 6)
+    }
+
+    @MainActor
+    func testAudioControlsAndDoubleTapsOnSavedLessons() async throws {
+        let app = try await launchPausedLesson()
+        let elapsed = app.staticTexts["playback.elapsed"]
+        let playPause = app.buttons["audio.playPause"]
+        func expectTime(_ expected: Int, file: StaticString = #filePath, line: UInt = #line) {
+            expectLessonTime(elapsed, expected, file: file, line: line)
+        }
         let before = try XCTUnwrap(playbackSeconds(elapsed.label))
         app.buttons["audio.forward"].tap()
         expectTime(before + 10)
