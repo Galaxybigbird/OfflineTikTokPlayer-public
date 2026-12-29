@@ -36,7 +36,7 @@ jobs:
             ios/OfflineTikTokPlayer/Services/{ArtworkStore,LibraryRepository,MicrosoftAccount,NetworkStatus,OfflineDownloads,OneDriveClient}.swift \
             ios/OfflineTikTokPlayer/Support/AppFiles.swift \
             ios/OfflineTikTokPlayer/UI/{DownloadsView,ElevitalityView,FeedPager,FeedView,LibraryView,MediaThumbnail,RootView}.swift \
-            ios/OfflineTikTokPlayer/Playback/{ContinuousAudioPlayer,ContinuousPictureInPicture,IsolatedVideoRecovery,PlaybackBuffer,PlaybackPresentationPolicy,PlaybackService,SpeakerAudioMix,StreamingVideoFrames}.swift \
+            ios/OfflineTikTokPlayer/Playback/{ContinuousAudioPlayer,ContinuousPictureInPicture,IsolatedVideoRecovery,LessonStream,PlaybackBuffer,PlaybackPresentationPolicy,PlaybackService,SpeakerAudioMix,StreamingVideoFrames}.swift \
             ios/OfflineTikTokPlayerTests/{AudioOnlyContinuityTests,AudioOutputContinuityTests,ContinuousAudioPlayerTests,ContinuousPictureInPictureTests,LibraryRefreshTests,NativeMediaTests,NativeStreamingPlaybackTests,PhonePlaybackReliabilityTests,PictureRecoveryTests,PlaybackContinuityTests,PlaybackPresentationPolicyTests,PlaybackSelectionVideoRegressionTests,SpeakerAudioTests,StreamingVideoFramesTests,VideoPresentationContinuityTests}.swift \
             ios/OfflineTikTokPlayerUITests/PlayerShellTests.swift
           bash scripts/test-core.sh
@@ -224,6 +224,8 @@ jobs:
           run_checked LessonTransport \
             "$phone_rel/testHTTPRepeatedLessonSeeksAndReusesThePreparedNextLesson" \
             "$phone_rel/testLessonScrubPreviewsWhileHeldAndCommitsOnlyTheFinalTarget" \
+            "$phone_rel/testLessonRangeWindowIsBoundedAndRejectsTheWrongBytes" \
+            "$phone_rel/testLessonRangeFailureFallsBackToDirectPlaybackAtTheIntro" \
             "$phone_rel/testAudioModeClaimsNowPlayingAndAdvertisesLessonTransport" \
             "$phone_rel/testLessonPiPSeeksTenSecondsAndPreservesPauseAndIntro" \
             "$phone_rel/testStreamedLessonUsesTrimOnStartAndRepeatAndSupportsFullRecording" \

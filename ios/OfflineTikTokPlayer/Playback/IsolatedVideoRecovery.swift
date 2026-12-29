@@ -37,7 +37,8 @@ final class IsolatedVideoRecovery {
 
     static func prepare(from source: AVPlayerItem) async throws -> IsolatedVideoRecovery {
         let asset: AVAsset
-        if let source = source.asset as? AVURLAsset { asset = AVURLAsset(url: source.url) }
+        if let stream = LessonStream.attached(to: source.asset) { asset = stream.makeAsset() }
+        else if let source = source.asset as? AVURLAsset { asset = AVURLAsset(url: source.url) }
         else { asset = source.asset }
         let item = AVPlayerItem(asset: asset)
         item.videoComposition = source.videoComposition

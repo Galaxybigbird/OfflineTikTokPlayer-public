@@ -531,7 +531,7 @@ final class ContinuousPictureInPicture: NSObject {
     }
     private static func prepareNativeVideoResource(for item: AVPlayerItem) async throws -> VideoResourcePreparation? {
         guard item.videoComposition == nil, let asset = item.asset as? AVURLAsset,
-              asset.url.isFileURL || asset.url.scheme == "https" else { return nil }
+              asset.url.isFileURL || asset.url.scheme == "https" || LessonStream.attached(to: asset) != nil else { return nil }
         let tracks = try await asset.loadTracks(withMediaType: .video)
         guard tracks.count == 1, let track = tracks.first else {
             return nil

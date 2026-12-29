@@ -60,6 +60,8 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         try await until { buffer.nextMediaID != nil }
         let first = try XCTUnwrap(service.player.currentItem)
         let staged = try XCTUnwrap(service.player.items().dropFirst().first)
+        let stream = try XCTUnwrap(LessonStream.attached(to: first.asset))
+        XCTAssertNotNil(LessonStream.attached(to: staged.asset))
         XCTAssertGreaterThanOrEqual(first.preferredForwardBufferDuration, 20)
         XCTAssertEqual(buffer.nextMediaID, lessons[1].id, "Repeat-one must leave the explicit next lesson ready")
         XCTAssertEqual(service.player.actionAtItemEnd, .pause)
@@ -85,6 +87,16 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         XCTAssertTrue((1...2).contains(seeks), "Keep only the in-flight seek and the latest target, got \(seeks)")
         try await until { abs((service.debugDisplayedVideoPositionSeconds ?? 0) - 24.25) < 0.15 }
         service.onPlaybackEvent = nil
+        // Re-open the same compressed media in a fresh decoder to ensure
+        // AVPlayer's own decoded frames cannot hide a second network read.
+        let reads = server.snapshot().ranges
+        let secondView = stream.makeAsset()
+        let duration = try await secondView.load(.duration)
+        XCTAssertEqual(duration.seconds, 30, accuracy: 0.1)
+        XCTAssertEqual(server.snapshot().ranges, reads, "Re-reading the lesson header must hit the in-memory window")
+        let retainedBytes = await stream.debugRetainedBytes()
+        XCTAssertGreaterThan(retainedBytes, 0)
+        XCTAssertLessThanOrEqual(retainedBytes, 16 * 1_024 * 1_024)
         XCTAssertFalse(service.wantsToPlay)
         let preparedResolutions = resolutions
         let started = CACurrentMediaTime()
@@ -97,6 +109,72 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         XCTAssertEqual(resolutions, preparedResolutions, "No fresh URL negotiation on Next")
         XCTAssertGreaterThan(server.snapshot().ranges, 0)
         XCTAssertLessThan(try XCTUnwrap(service.player.currentItem).currentTime().seconds, 9)
+    }
+
+    func testLessonRangeFailureFallsBackToDirectPlaybackAtTheIntro() async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        let source = try XCTUnwrap(fixture.savedURLs[fixture.aID])
+        let hash = try AppFiles.hash(source)
+        let server = try HTTPPlaybackFixtureServer(files: ["/practice.mp4": try Data(contentsOf: source)])
+        let base = try await server.start()
+        addTeardownBlock { server.stop() }
+        // The server reports a different total. Never combine these ranges.
+        let asset = AssetReference(driveID: "fixture", itemID: "test", fileName: "practice.mp4",
+            byteSize: hash.size + 1, sha256: hash.sha256, contentType: "video/mp4")
+        var lesson = MediaRecord(id: "elevitality:lesson:99", title: "Practice",
+            duration: 30, status: .ready, asset: asset)
+        lesson.lessonIntro = LessonIntro(sourceSHA256: hash.sha256, endSeconds: 4.25)
+        try fixture.library.install(LibraryCatalog(libraryID: "local:practice", media: [lesson],
+            playlists: [PlaylistRecord(id: fixture.playlist, name: "Practice", itemIDs: [lesson.id])]))
+        let cache = try PlaybackMediaCache(directory: fixture.temporary.appendingPathComponent("stream"), byteLimit: 1) { _ in
+            throw CatalogError.invalid("No full-file cache")
+        }
+        var refreshes = 0
+        let service = fixture.own(PlaybackService(library: fixture.library, downloads: fixture.downloads,
+            cloud: fixture.cloud, bookmarkURL: fixture.bookmark, activateSession: {}, mediaCache: cache,
+            resolveRemote: { base.appendingPathComponent($0.fileName) },
+            refreshRemote: { refreshes += 1; return base.appendingPathComponent($0.fileName) }))
+        defer { service.pause() }
+        service.setAudioOnly(true)
+        service.skipLessonIntros = true
+        try await until { fixture.downloads.network.isConnected }
+        service.start(playlistIDs: [fixture.playlist], at: lesson.id)
+        try await until { service.player.timeControlStatus == .playing &&
+            (service.player.currentItem?.currentTime().seconds ?? 0) >= 4.25 }
+        XCTAssertEqual(refreshes, 1)
+        XCTAssertEqual(service.queue.currentID, lesson.id)
+        let item = try XCTUnwrap(service.player.currentItem)
+        XCTAssertNil(LessonStream.attached(to: item.asset))
+        XCTAssertEqual((item.asset as? AVURLAsset)?.url.host, "localhost")
+    }
+
+    func testLessonRangeWindowIsBoundedAndRejectsTheWrongBytes() async throws {
+        let perPage = LessonStream.pageSize
+        let size = perPage * 40 + 53
+        XCTAssertTrue(LessonStream.matches(range: 0..<perPage, size: size, status: 206,
+            header: "bytes 0-\(perPage - 1)/\(size)"))
+        XCTAssertFalse(LessonStream.matches(range: 0..<perPage, size: size, status: 200, header: nil))
+        XCTAssertFalse(LessonStream.matches(range: 0..<perPage, size: size, status: 206,
+            header: "bytes 1-\(perPage)/\(size)"))
+        XCTAssertFalse(LessonStream.matches(range: 0..<perPage, size: size, status: 206,
+            header: "bytes 0-\(perPage - 1)/\(size + 1)"))
+        var window = LessonStream.Window(limit: 3)
+        for page in 0..<40 {
+            let start = Int64(page) * perPage
+            window.append(Data(repeating: UInt8(page), count: Int(perPage)), at: start)
+            window.trim(protecting: [])
+            XCTAssertLessThanOrEqual(window.byteCount, 3 * Int(perPage))
+        }
+        XCTAssertNil(window.read(from: 0, to: 7))
+        XCTAssertEqual(window.read(from: 37 * perPage + 2, to: 37 * perPage + 5), Data([37, 37, 37]))
+        window.append(Data(repeating: 40, count: 53), at: 40 * perPage)
+        window.trim(protecting: [])
+        XCTAssertNil(window.read(from: 38 * perPage, to: 39 * perPage), "Keep the page recently read on rewind")
+        XCTAssertEqual(window.read(from: size - 2, to: size), Data([40, 40]))
+        window.limit = 1
+        window.trim(protecting: [])
+        XCTAssertEqual(window.byteCount, 53)
     }
 
     func testLessonScrubPreviewsWhileHeldAndCommitsOnlyTheFinalTarget() async throws {

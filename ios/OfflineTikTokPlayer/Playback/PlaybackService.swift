@@ -581,6 +581,7 @@ final class PlaybackService: NSObject {
     @ObservationIgnored private let refreshRemote: (AssetReference) async throws -> URL
     @ObservationIgnored private let preparePCM: PreparePCM
     @ObservationIgnored private var nativeAudioFallbackIDs = Set<String>()
+    @ObservationIgnored private var directLessonIDs = Set<String>()
     @ObservationIgnored private var usesNativeAudio = false
     @ObservationIgnored private var nativeSeekTicket: UInt64?
     @ObservationIgnored private var queuedLessonSeek: (seek: PlaybackTimeline.Seek, preview: Bool)?
@@ -893,6 +894,7 @@ final class PlaybackService: NSObject {
         queue = PlaybackQueue(ids: ids, startAt: mediaID, shuffle: shuffle)
         queue.repeatMode = repeatMode
         intent.requestPlay(); remoteRetries.removeAll(); enhancedRetries.removeAll(); nativeAudioFallbackIDs.formIntersection(Set(ids)); message = nil
+        directLessonIDs.formIntersection(Set(ids))
         activateAudio()
         guard audioCommand == command else { return }
         loadCurrent()
@@ -1311,7 +1313,8 @@ final class PlaybackService: NSObject {
                     try Task.checkCancellation()
                     guard self.generation == request else { return }
                     self.currentIsLocal = source.usesPCM
-                    let playerItem = self.makePlayerItem(item, url: source.url, mastered: resolved.mastered, enhanced: resolved.enhanced)
+                    let playerItem = self.makePlayerItem(item, url: source.url, mastered: resolved.mastered,
+                        enhanced: resolved.enhanced, direct: forceRemote)
                     playerItem.preferredForwardBufferDuration = self.activeForwardBuffer
                     var usePCM = source.usesPCM && !self.usesNativeTransport(item.id)
                     if usePCM {
@@ -2592,8 +2595,21 @@ final class PlaybackService: NSObject {
         loadCurrent(position: position)
     }
 
-    private func makePlayerItem(_ media: MediaRecord, url: URL, mastered: Bool = false, enhanced: Bool = false) -> AVPlayerItem {
-        let item = AVPlayerItem(url: url)
+    private func makePlayerItem(_ media: MediaRecord, url: URL, mastered: Bool = false,
+                                enhanced: Bool = false, direct: Bool = false) -> AVPlayerItem {
+        let item: AVPlayerItem
+        var streamable = url.scheme == "https"
+        #if DEBUG
+        streamable = streamable || (url.scheme == "http" && url.host == "localhost")
+        #endif
+        if media.isElevitalityLesson, streamable, !direct, !directLessonIDs.contains(media.id),
+           let asset = enhanced ? media.preferredStream : media.asset, asset.byteSize > 0,
+           asset.contentType.lowercased() == "video/mp4" {
+            let stream = LessonStream(url: url, size: asset.byteSize)
+            item = AVPlayerItem(asset: stream.makeAsset())
+        } else {
+            item = AVPlayerItem(url: url)
+        }
         if enhanced { enhancedItems.add(item) }
         speakerAudio.configureNormalization(media.normalizationGainDB, for: item, mastered: mastered)
         return item
@@ -3745,6 +3761,13 @@ final class PlaybackService: NSObject {
     private func handlePlaybackFailure(startupTimedOut: Bool = false) {
         cancelStallRecovery()
         guard let item = current else { return }
+        if item.isElevitalityLesson, !currentIsLocal, let asset = observedItem?.asset,
+           LessonStream.attached(to: asset) != nil, directLessonIDs.insert(item.id).inserted {
+            // Unsupported ranges, an expired URL or a transport error must
+            // never make an otherwise playable lesson unavailable.
+            loadCurrent(position: clock.position, forceRemote: true)
+            return
+        }
         if !currentIsLocal, let failed = player.currentItem, enhancedItems.contains(failed) {
             if enhancedRetries.insert(item.id).inserted {
                 loadCurrent(position: clock.position, forceRemote: true, useOriginal: false); return
@@ -4018,7 +4041,12 @@ final class PlaybackService: NSObject {
     private func refreshAudioProcessing() {
         let enhance = SpeakerAudioMix.shouldEnhance(enabled: speakerSound, routes: audioRoutes())
         // Exactly one audible transport owns speaker processing.
-        speakerAudio.update(items: buffer.retainedItems, enabled: usesNativeAudio && enhance)
+        let items = buffer.retainedItems
+        speakerAudio.update(items: items, enabled: usesNativeAudio && enhance)
+        for item in items {
+            LessonStream.attached(to: item.asset)?.setWindow(active: item === observedItem,
+                conservingMemory: !presentationPolicy.applicationIsActive && item !== observedItem)
+        }
         continuousAudio.setSpeakerEnabled(!usesNativeAudio && enhance)
     }
 
@@ -4230,6 +4258,9 @@ final class PlaybackService: NSObject {
                 // Reclaim non-essential video/cache RAM under iOS's strict background Jetsam limit.
                 self.buffer.discardPrevious()
                 self.trimMediaCacheToCurrent()
+                for item in self.buffer.retainedItems where item !== self.observedItem {
+                    LessonStream.attached(to: item.asset)?.setWindow(active: false, conservingMemory: true)
+                }
                 self.onMemoryTrimRequested?()
                 self.backgroundVideoSuspendTask?.cancel()
                 let wait: Duration = (self.automaticPiP && self.presentationPolicy.allowsPictureInPicture)
@@ -4320,6 +4351,9 @@ final class PlaybackService: NSObject {
                 self.buffer.discardNext(); self.buffer.discardPrevious()
                 self.continuousAudio.trimWindow(preserving: self.queue.currentID)
                 self.refreshAudioProcessing()
+                if let asset = self.observedItem?.asset {
+                    LessonStream.attached(to: asset)?.setWindow(active: true, conservingMemory: true)
+                }
                 self.onMemoryTrimRequested?()
             }
         })
