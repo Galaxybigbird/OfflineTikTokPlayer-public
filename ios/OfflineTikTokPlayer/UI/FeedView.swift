@@ -461,7 +461,10 @@ struct SeekBar: View {
     private var displayedPosition: Double { min(max(0, scrub.position ?? elapsed), max(1, duration)) }
     var body: some View {
         VStack(spacing: 0) {
-            Slider(value: Binding(get: { displayedPosition }, set: { scrub.update($0, mediaID: mediaID) }),
+            Slider(value: Binding(get: { displayedPosition }, set: { value in
+                scrub.update(value, mediaID: mediaID)
+                playback.previewLessonSeekElapsed(value, mediaID: mediaID)
+            }),
                    in: 0...max(1, duration)) { editing in
                 if editing { scrub.begin(mediaID: mediaID, position: elapsed) }
                 else if let value = scrub.finish(mediaID: playback.queue.currentID ?? ""), playback.queue.currentID == mediaID {
@@ -484,6 +487,10 @@ struct SeekBar: View {
         }
         .onChange(of: playback.isLoading) { _, loading in if loading { scrub = PlaybackScrub() } }
         .onChange(of: playback.queue.currentID) { _, _ in scrub = PlaybackScrub() }
+        .onDisappear {
+            if scrub.position != nil { playback.finishLessonPreview(for: mediaID) }
+            scrub = PlaybackScrub()
+        }
     }
     private func time(_ seconds: Double) -> String {
         let clamped = seconds.isFinite ? min(max(0, seconds), Double(Int.max / 2)) : 0

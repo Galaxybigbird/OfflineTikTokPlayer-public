@@ -431,6 +431,17 @@ final class PlaybackService: NSObject {
     private func startTime(for item: MediaRecord?) -> Double {
         skipLessonIntros ? (item?.lessonStart ?? 0) : 0
     }
+    // Lessons seek often and do not need a separate gapless short-clip audio
+    // clock. Keep the same single transport for Saved, streamed and 2x playback.
+    private func usesNativeTransport(_ id: String) -> Bool {
+        nativeAudioFallbackIDs.contains(id) || library.catalog.mediaByID[id]?.isElevitalityLesson == true
+    }
+
+    private var activeForwardBuffer: TimeInterval {
+        // Leave room for two forward jumps plus decoder run-up. A local file
+        // doesn't need network lookahead and short clips keep their old policy.
+        !currentIsLocal && current?.isElevitalityLesson == true ? 32 : 8
+    }
     private func applyLessonTiming() {
         guard current?.isElevitalityLesson == true else { return }
         updateAudioSuccessor()
@@ -572,6 +583,10 @@ final class PlaybackService: NSObject {
     @ObservationIgnored private var nativeAudioFallbackIDs = Set<String>()
     @ObservationIgnored private var usesNativeAudio = false
     @ObservationIgnored private var nativeSeekTicket: UInt64?
+    @ObservationIgnored private var queuedLessonSeek: (seek: PlaybackTimeline.Seek, preview: Bool)?
+    @ObservationIgnored private var seekingPreview = false
+    @ObservationIgnored private var lessonPreviewTarget: Double?
+    @ObservationIgnored private var lessonPreviewTask: Task<Void, Never>?
     @ObservationIgnored private var warmTask: Task<Void, Never>?
     @ObservationIgnored private var warmRevision = 0
     @ObservationIgnored private weak var observedItem: AVPlayerItem?
@@ -956,7 +971,8 @@ final class PlaybackService: NSObject {
         pendingInitialClockBinding = nil; statusHandledGeneration = nil
         pausedExplicitVisitOwnership = nil
         observedItem = nil; itemObservation = nil; readyGeneration = nil
-        let tasks = [loadTask, warmTask, audioCheckTask, audioPollTask, stallTask, backgroundVideoSuspendTask].compactMap { $0 }
+        let tasks = [loadTask, warmTask, audioCheckTask, audioPollTask, stallTask, backgroundVideoSuspendTask, lessonPreviewTask].compactMap { $0 }
+        resetLessonPreview()
         loadTask = nil; warmTask = nil; audioCheckTask = nil; audioPollTask = nil; stallTask = nil; backgroundVideoSuspendTask = nil
         for task in tasks { task.cancel() }
         Task {
@@ -1025,6 +1041,55 @@ final class PlaybackService: NSObject {
         seek(playbackRange.sourceTime(for: seconds))
     }
 
+    /// The thumb and labels are local to the slider. Sample its latest value at
+    /// most 12 times/s, and avoid starting remote reads for every position passed.
+    func previewLessonSeekElapsed(_ seconds: Double, mediaID: String) {
+        guard seconds.isFinite, queue.currentID == mediaID, current?.isElevitalityLesson == true,
+              !isLoading, readyGeneration == generation, usesNativeAudio, clock.duration > 0 else { return }
+        let request = generation
+        if lessonPreviewTarget == nil {
+            explicitVideoSeekGeneration = request
+            cancelFastForward(resumeNormalRate: false)
+            cancelStallRecovery()
+            player.pause() // Preserve user intent so release also works while paused.
+            guard generation == request else { return }
+        }
+        lessonPreviewTarget = playbackRange.sourceTime(for: seconds)
+        guard videoAllowed, lessonPreviewTask == nil else { return }
+        lessonPreviewTask = Task { @MainActor [weak self] in
+            var last: Double?
+            while !Task.isCancelled {
+                guard let self, self.generation == request, !Task.isCancelled else { return }
+                guard let target = self.lessonPreviewTarget, target != last, self.videoAllowed,
+                      let item = self.observedItem, self.player.currentItem === item else {
+                    self.lessonPreviewTask = nil
+                    return
+                }
+                let time = CMTime(seconds: target, preferredTimescale: 48_000)
+                if !self.currentIsLocal && !item.loadedTimeRanges.contains(where: { CMTimeRangeContainsTime($0.timeRangeValue, time: time) }) {
+                    // Wait for the finger to settle before fetching a distant range.
+                    do { try await Task.sleep(for: .milliseconds(130)) } catch { return }
+                    guard !Task.isCancelled, self.generation == request else { return }
+                    guard self.lessonPreviewTarget == target else { continue }
+                }
+                last = target
+                self.seekNativeAudio(target, preview: true)
+                do { try await Task.sleep(for: .milliseconds(85)) } catch { return }
+            }
+        }
+    }
+
+    func finishLessonPreview(for mediaID: String) {
+        guard queue.currentID == mediaID, let target = lessonPreviewTarget else { return }
+        seek(target)
+    }
+
+    private func resetLessonPreview() {
+        lessonPreviewTask?.cancel()
+        lessonPreviewTask = nil
+        lessonPreviewTarget = nil
+    }
+
     /// The two edges of the picture always seek within the current video.
     func seekTenSeconds(forward: Bool) {
         guard current != nil, !isLoading, clock.duration > 0 else { return }
@@ -1042,6 +1107,7 @@ final class PlaybackService: NSObject {
 
     func seek(_ requestedSeconds: Double) {
         guard requestedSeconds.isFinite else { return }
+        resetLessonPreview()
         let seconds = max(playbackRange.start, requestedSeconds)
         beginAudioCommand()
         pausedSyncRetryCount = 0
@@ -1118,6 +1184,8 @@ final class PlaybackService: NSObject {
         if displayedVideoMediaID != queue.currentID { displayedVideoMediaID = nil }
         continuousPiP.beginReadinessUpdates()
         defer { continuousPiP.endReadinessUpdates() }
+        resetLessonPreview()
+        queuedLessonSeek = nil; seekingPreview = false
         pendingAudioSeek = nil; nativeSeekTicket = nil; nativeSilenceSince = nil; completePiPSkip()
         videoClockSyncActive = nil
         pendingInitialClockBinding = nil; statusHandledGeneration = nil
@@ -1156,13 +1224,13 @@ final class PlaybackService: NSObject {
         // eligibility as an explicit handoff. Re-resolve a rejected remote stage.
         let eligibleAdoption = adopting.flatMap { $0.isLocal || allowRemote ? $0 : nil }
         let selectedAtRequest = !forceRemote && !audioAlreadySelected
-            && !nativeAudioFallbackIDs.contains(queue.currentID ?? "")
+            && !usesNativeTransport(queue.currentID ?? "")
             && queue.currentID.flatMap { continuousAudio.entry(for: $0) } != nil
         if selectedAtRequest, let id = queue.currentID {
             selectContinuousAudio(id: id, position: position)
             resumeContinuousAudio()
         }
-        if !forceRemote, let id = queue.currentID, !nativeAudioFallbackIDs.contains(id), continuousAudio.entry(for: id) != nil {
+        if !forceRemote, let id = queue.currentID, !usesNativeTransport(id), continuousAudio.entry(for: id) != nil {
             // Prepared PCM audio was decoded from a verified local file and runs
             // with external clock / waiting disabled; pair it only with a local video.
             let prepared = eligibleAdoption.flatMap { $0.isLocal ? $0 : nil } ?? buffer.advance(to: id, allowRemote: false,
@@ -1180,16 +1248,21 @@ final class PlaybackService: NSObject {
             }
         }
         if !forceRemote, !selectedAtRequest, !audioAlreadySelected, let id = queue.currentID,
-           eligibleAdoption?.isLocal == false || buffer.hasRemotePreparation(for: id) || nativeAudioFallbackIDs.contains(id) {
+           eligibleAdoption?.isLocal == false || buffer.hasRemotePreparation(for: id) || usesNativeTransport(id) {
+            // Advancing an already-playing queue can expose the start of a
+            // trimmed introduction before the new item's ready callback.
+            if current?.isElevitalityLesson == true, position > 0 { player.pause() }
+            guard generation == request, queue.currentID == id else { return }
             let prepared = eligibleAdoption ?? buffer.advance(to: id, allowRemote: allowRemote,
                 ifEligible: { self.generation == request && self.queue.currentID == id })
             guard generation == request, queue.currentID == id else { return }
-            if let prepared, !prepared.isLocal || nativeAudioFallbackIDs.contains(id) {
+            if let prepared, !prepared.isLocal || usesNativeTransport(id) {
                 continuousAudio.clearSelection()
                 setNativeAudioOwner(true)
                 guard generation == request, queue.currentID == id else { return }
                 currentIsLocal = prepared.isLocal; audioLoadingID = nil
-                observeCurrent(prepared.item, position: position, request: request, rewind: prepared.needsRewind)
+                observeCurrent(prepared.item, position: position, request: request, rewind: prepared.needsRewind,
+                    preparedLesson: current?.isElevitalityLesson == true)
                 prepareUpcoming()
                 return
             }
@@ -1239,8 +1312,8 @@ final class PlaybackService: NSObject {
                     guard self.generation == request else { return }
                     self.currentIsLocal = source.usesPCM
                     let playerItem = self.makePlayerItem(item, url: source.url, mastered: resolved.mastered, enhanced: resolved.enhanced)
-                    playerItem.preferredForwardBufferDuration = 8
-                    var usePCM = source.usesPCM && !self.nativeAudioFallbackIDs.contains(item.id)
+                    playerItem.preferredForwardBufferDuration = self.activeForwardBuffer
+                    var usePCM = source.usesPCM && !self.usesNativeTransport(item.id)
                     if usePCM {
                         failurePhase = .pcmPreparationFailed
                         #if DEBUG
@@ -1418,35 +1491,62 @@ final class PlaybackService: NSObject {
         guard usesNativeAudio, nativeSeekTicket == nil, readyGeneration == generation,
               let item = observedItem, player.currentItem === item else { return }
         let request = generation
+        let playing = intent.canPlay && lessonPreviewTarget == nil
         if let presentation = videoPresentation, presentation.request == request {
             if continuousPiP.installTimeline(presentation.ticket, positionSeconds: clock.position,
-                durationSeconds: clock.duration, isPlaying: intent.canPlay, displayRate: transportRate) {
+                durationSeconds: clock.duration, isPlaying: playing, displayRate: transportRate) {
                 _ = continuousPiP.activate(presentation.ticket)
             }
         }
         guard usesNativeAudio, generation == request, observedItem === item, player.currentItem === item else { return }
         if videoAllowed { monitorFirstFrame(item, request: request) }
         guard usesNativeAudio, generation == request, observedItem === item, player.currentItem === item else { return }
+        guard lessonPreviewTarget == nil else { return }
         updateAudioSuccessor()
         if intent.canPlay {
-            if isFastForwarding { player.playImmediately(atRate: transportRate) }
+            if isFastForwarding || current?.isElevitalityLesson == true { player.playImmediately(atRate: transportRate) }
             else { player.play() }
         } else { player.pause() }
         updateNowPlaying()
     }
 
-    private func seekNativeAudio(_ seconds: Double) {
+    private func seekNativeAudio(_ seconds: Double, preview: Bool = false) {
         guard usesNativeAudio, let item = observedItem, player.currentItem === item,
               let seek = clock.beginSeek(to: seconds) else { return }
+        let lesson = current?.isElevitalityLesson == true
+        if lesson, nativeSeekTicket != nil {
+            // Each tap updates the clock immediately so repeated +/-10 accumulates.
+            // Keep one decoder operation and only the newest destination behind it.
+            queuedLessonSeek = (seek, preview)
+            if !preview, seekingPreview {
+                seekingPreview = false
+                item.cancelPendingSeeks()
+            }
+            return
+        }
         let request = generation, ticket = continuousPiP.beginSeek()
         guard generation == request, usesNativeAudio, observedItem === item, player.currentItem === item else { return }
         nativeSeekTicket = ticket
-        recordDiagnostic(.seekRequested)
-        seekPlayer(player, CMTime(seconds: seek.target, preferredTimescale: 48_000)) { [weak self, weak item] finished in
+        if !preview { recordDiagnostic(.seekRequested) }
+        issueNativeSeek(seek, preview: preview, lesson: lesson, item: item, request: request, ticket: ticket)
+        if !preview { updateNowPlaying() }
+    }
+
+    private func issueNativeSeek(_ seek: PlaybackTimeline.Seek, preview: Bool, lesson: Bool,
+                                 item: AVPlayerItem, request: Int, ticket: UInt64) {
+        seekingPreview = preview
+        let completion: @Sendable (Bool) -> Void = { [weak self, weak item] finished in
             Task { @MainActor in
                 guard let self, let item, self.usesNativeAudio, self.generation == request,
                       self.observedItem === item, self.player.currentItem === item,
                       self.nativeSeekTicket == ticket else { return }
+                if let latest = self.queuedLessonSeek {
+                    self.queuedLessonSeek = nil
+                    self.issueNativeSeek(latest.seek, preview: latest.preview, lesson: true,
+                        item: item, request: request, ticket: ticket)
+                    return
+                }
+                self.seekingPreview = false
                 self.nativeSeekTicket = nil
                 self.continuousPiP.completeSeek(ticket)
                 guard self.clock.completeSeek(seek, actualPosition: item.currentTime().seconds) else { return }
@@ -1455,7 +1555,16 @@ final class PlaybackService: NSObject {
                 self.completePiPSkip()
             }
         }
-        updateNowPlaying()
+        let time = CMTime(seconds: seek.target, preferredTimescale: 48_000)
+        guard lesson else { seekPlayer(player, time, completion); return }
+        // Allow keyframe-friendly previews, then land within a frame on
+        // release. Never seek back into a skipped intro or beyond the end.
+        let tolerance = preview ? 0.45 : 1.0 / 30
+        let before = min(tolerance, max(0, seek.target - playbackRange.start))
+        let after = min(tolerance, max(0, clock.duration - seek.target))
+        recordPlaybackEvent("lessonSeekIssued")
+        player.seek(to: time, toleranceBefore: CMTime(seconds: before, preferredTimescale: 48_000),
+            toleranceAfter: CMTime(seconds: after, preferredTimescale: 48_000), completionHandler: completion)
     }
 
     /// Keep the muted player's selected audio track available to its native
@@ -1514,8 +1623,9 @@ final class PlaybackService: NSObject {
     }
 
     private func observeCurrent(_ playerItem: AVPlayerItem, position: Double, request: Int, rewind: Bool = false,
-                                retainedPreviousStart: Bool = false) {
-        playerItem.preferredForwardBufferDuration = 8
+                                retainedPreviousStart: Bool = false, preparedLesson: Bool = false) {
+        playerItem.preferredForwardBufferDuration = activeForwardBuffer
+        if preparedLesson { playerItem.cancelPendingSeeks() }
         continuousPiP.beginReadinessUpdates()
         defer { continuousPiP.endReadinessUpdates() }
         observedItem = playerItem
@@ -1605,7 +1715,20 @@ final class PlaybackService: NSObject {
                               self.observedItem === playerItem, self.player.currentItem === playerItem else { return }
                         self.refreshAudioProcessing()
                         self.recordPlaybackEvent("itemReady")
-                        if position > 0 || rewind { self.seekNativeAudio(position) }
+                        // The controls become available before optional speaker
+                        // processing finishes. Never override a newer user seek.
+                        guard self.explicitVideoSeekGeneration != request else { return }
+                        if preparedLesson {
+                            let actual = playerItem.currentTime().seconds
+                            if actual.isFinite, actual >= position, actual - position <= 0.05 {
+                                self.clock.sample(position: actual)
+                                self.restoreNativePresentation()
+                            } else {
+                                // The staged seek is only a hint. Recheck the
+                                // selected intro policy at the actual handoff.
+                                self.seekNativeAudio(position)
+                            }
+                        } else if position > 0 || rewind { self.seekNativeAudio(position) }
                         else { self.restoreNativePresentation() }
                         return
                     }
@@ -2041,16 +2164,17 @@ final class PlaybackService: NSObject {
         let active = current
         let previous = previousID.flatMap { library.catalog.mediaByID[$0] }
         let explicitSuccessor = nextID.flatMap { library.catalog.mediaByID[$0] }
-        // The PCM clock loops by seeking the active video. Only native audio consumes
-        // a second copy of the current AVPlayerItem at that boundary.
-        let loopsOnActiveVideo = active != nil && naturalID == active?.id && !usesNativeAudio
-            && continuousAudio.isSelected && continuousAudio.selectedID == active?.id
+        // Rewind a long lesson on its own item. Use our one queued decoder
+        // for the explicit Next button even when repeat-one is selected.
+        let isLesson = active?.isElevitalityLesson == true
+        let loopsOnActiveVideo = active != nil && naturalID == active?.id && (isLesson ||
+            (!usesNativeAudio && continuousAudio.isSelected && continuousAudio.selectedID == active?.id))
         let videoSuccessorID = loopsOnActiveVideo ? upcoming.first?.id : naturalID
         let successor = videoSuccessorID.flatMap { library.catalog.mediaByID[$0] }
         // With two clips, Previous and explicit Next can be the same decoder.
         let separatePrevious = loopsOnActiveVideo && previous?.id == videoSuccessorID ? nil : previous
         let pcmIDs = Set([active?.id, previous?.id, nextID].compactMap { $0 })
-        continuousAudio.setWindow(pcmIDs.subtracting(nativeAudioFallbackIDs))
+        continuousAudio.setWindow(pcmIDs.filter { !usesNativeTransport($0) })
         updateAudioSuccessor()
         if buffer.nextMediaID != videoSuccessorID { buffer.discardNext() }
         guard generation == request, warmRevision == revision else { return }
@@ -2072,7 +2196,7 @@ final class PlaybackService: NSObject {
                 : ([active, previous].compactMap { $0 } + upcoming).compactMap(\.preferredStream)
             await self.mediaCache?.setWindow(pinned, revision: revision)
             guard !Task.isCancelled, self.generation == request else { return }
-            if backgroundAudioOnly {
+            if backgroundAudioOnly && !isLesson {
                 // Keep background audio gapless for local clips without allocating
                 // offscreen video items, AVVideoCompositions, or 256 MB remote prefetches
                 // under iOS's strict background Jetsam limit.
@@ -2084,7 +2208,7 @@ final class PlaybackService: NSObject {
                 }
                 return
             }
-            if self.usesNativeAudio {
+            if self.usesNativeAudio && !isLesson {
                 while !Task.isCancelled, self.generation == request, self.intent.canPlay,
                       self.readyGeneration != request || self.clock.position < 0.05 {
                     do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
@@ -2094,7 +2218,7 @@ final class PlaybackService: NSObject {
             // Repeat-one uses the current prefix for its natural boundary; its
             // explicit Next still needs the second slot, including Saved media
             // that the later network-prefetch loop deliberately skips.
-            if let explicitSuccessor, explicitSuccessor.id != naturalID,
+            if let explicitSuccessor, explicitSuccessor.id != naturalID, !self.usesNativeTransport(explicitSuccessor.id),
                self.continuousAudio.entry(for: explicitSuccessor.id) == nil {
                 if let local = await self.warmSource(explicitSuccessor, allowRemote: false) {
                     await self.prepareWarmAudio(id: explicitSuccessor.id, url: local.source.url,
@@ -2102,7 +2226,10 @@ final class PlaybackService: NSObject {
                 }
                 guard !Task.isCancelled, self.generation == request, self.warmRevision == revision else { return }
             }
-            async let previousPreparation: Void = self.preparePrevious(separatePrevious, request: request, revision: revision)
+            // The outgoing lesson is already retained. Don't compete for the
+            // connection with an additional cold previous asset.
+            async let previousPreparation: Void = self.preparePrevious(isLesson ? nil : separatePrevious,
+                request: request, revision: revision)
             // Resolve and enqueue the next AVPlayerItem immediately before full-file transfers.
             let nextNeedsLocalUpgrade = successor.map {
                 self.buffer.hasPrepared($0.id) && !self.buffer.hasLocalPrepared($0.id)
@@ -2116,7 +2243,7 @@ final class PlaybackService: NSObject {
                     // Full-duration duplicate items avoid an end-notification seek for repeat-one.
                     // Never infer a trim point from a silent tail or catalog duration.
                     let playerItem = self.makePlayerItem(next, url: url, mastered: preparedSource.mastered, enhanced: preparedSource.enhanced)
-                    playerItem.preferredForwardBufferDuration = 3
+                    playerItem.preferredForwardBufferDuration = next.isElevitalityLesson && !backgroundAudioOnly ? 6 : 3
                     let videoPreparation: ContinuousPictureInPicture.VideoResourcePreparation?
                     if local {
                         #if DEBUG
@@ -2137,7 +2264,7 @@ final class PlaybackService: NSObject {
                         #endif
                     }
                     guard !Task.isCancelled, self.generation == request, self.warmRevision == revision else { return }
-                    if (!local || self.nativeAudioFallbackIDs.contains(next.id)),
+                    if (!local || self.usesNativeTransport(next.id)),
                        self.speakerAudio.needsPreparation(for: playerItem) {
                         await self.speakerAudio.prepare(playerItem, within: .milliseconds(250))
                         guard !Task.isCancelled, self.generation == request, self.warmRevision == revision else { return }
@@ -2147,15 +2274,23 @@ final class PlaybackService: NSObject {
                             mastered: preparedSource.mastered)
                         guard !Task.isCancelled, self.generation == request, self.warmRevision == revision else { return }
                     }
-                    self.buffer.stage(.init(mediaID: next.id, item: playerItem, isLocal: local), requireLocal: nextNeedsLocalUpgrade,
+                    let staged = self.buffer.stage(.init(mediaID: next.id, item: playerItem, isLocal: local), requireLocal: nextNeedsLocalUpgrade,
                         after: active?.id, videoPreparation: videoPreparation, ifEligible: {
                             !Task.isCancelled && self.generation == request && self.warmRevision == revision
                         })
+                    let start = self.startTime(for: next)
+                    if staged, start > 0, self.generation == request, self.warmRevision == revision,
+                       self.player.currentItem !== playerItem {
+                        // Warm the actual first lesson frame, not a minute of
+                        // music. Some remote items defer this until adoption.
+                        playerItem.seek(to: CMTime(seconds: start, preferredTimescale: 48_000),
+                            toleranceBefore: .zero, toleranceAfter: CMTime(value: 1, timescale: 30)) { _ in }
+                    }
                     self.updateAudioSuccessor()
                     self.refreshAudioProcessing()
                 }
             }
-            if self.downloads.network.isConnected, self.wantsToPlay {
+            if !isLesson, self.downloads.network.isConnected, self.wantsToPlay {
                 if self.usesNativeAudio && !self.currentIsLocal {
                     await self.waitBrieflyForActiveRemoteCushion(request: request, revision: revision)
                     guard !Task.isCancelled, self.generation == request, self.warmRevision == revision else { return }
@@ -2168,7 +2303,7 @@ final class PlaybackService: NSObject {
                     .compactMap { self.library.catalog.mediaByID[$0] }
                 for item in warmOrder {
                     guard !Task.isCancelled, self.warmRevision == revision else { return }
-                    guard let asset = item.preferredStream else { continue }
+                    guard !item.isElevitalityLesson, let asset = item.preferredStream else { continue }
                     if self.usesNativeAudio && !self.currentIsLocal {
                         await self.yieldBrieflyIfActiveRemoteStalled(request: request, revision: revision)
                         guard !Task.isCancelled, self.generation == request, self.warmRevision == revision else { return }
@@ -2263,7 +2398,7 @@ final class PlaybackService: NSObject {
                 #endif
             }
             guard !Task.isCancelled, self.generation == request, self.warmRevision == revision else { return }
-            if (!local || self.nativeAudioFallbackIDs.contains(previous.id)),
+            if (!local || self.usesNativeTransport(previous.id)),
                self.speakerAudio.needsPreparation(for: item) {
                 await self.speakerAudio.prepare(item, within: .milliseconds(250))
                 guard !Task.isCancelled, self.generation == request, self.warmRevision == revision else { return }
@@ -2465,7 +2600,7 @@ final class PlaybackService: NSObject {
     }
 
     private func prepareWarmAudio(id: String, url: URL, normalizationGainDB: Double? = nil, mastered: Bool = false) async {
-        guard !nativeAudioFallbackIDs.contains(id) else { return }
+        guard !usesNativeTransport(id) else { return }
         continuousAudio.configureLoudness(id: id, url: url, gainDB: normalizationGainDB, mastered: mastered)
         _ = try? await continuousAudio.prepare(id: id, url: url)
     }
@@ -2481,8 +2616,8 @@ final class PlaybackService: NSObject {
         let naturalID = isInteractingWithFeed ? nil : following.next(explicit: false).flatMap { id in
             startTime(for: library.catalog.mediaByID[id]) > 0 ? nil : id
         }
-        let next = nativeAudioFallbackIDs.contains(id)
-            ? nil : naturalID.flatMap { nativeAudioFallbackIDs.contains($0) ? nil : $0 }
+        let next = usesNativeTransport(id)
+            ? nil : naturalID.flatMap { usesNativeTransport($0) ? nil : $0 }
         continuousAudio.follow(from: id, to: next)
         // When AVQueuePlayer owns audible playback and the natural boundary has a
         // video-prepared staged item with no prepared PCM handoff yet, let
@@ -2490,9 +2625,9 @@ final class PlaybackService: NSObject {
         let canAutoAdvanceNative = usesNativeAudio && !continuousAudio.isSelected
             && intent.canPlay && !isInteractingWithFeed
             && naturalID.map { target in
-                let fallback = nativeAudioFallbackIDs.contains(target)
-                return buffer.hasPreparedWithVideoResource(target, allowLocal: fallback)
-                    && (fallback || continuousAudio.entry(for: target) == nil)
+                let native = usesNativeTransport(target)
+                return buffer.hasPreparedWithVideoResource(target, allowLocal: native)
+                    && (native || continuousAudio.entry(for: target) == nil)
             } == true
         buffer.automaticAdvancementEnabled = canAutoAdvanceNative
     }
@@ -2558,7 +2693,7 @@ final class PlaybackService: NSObject {
     }
 
     private func recoverUnexpectedNativeAudioStop() -> Bool {
-        guard usesNativeAudio, intent.canPlay, !intent.isInterrupted,
+        guard usesNativeAudio, intent.canPlay, !intent.isInterrupted, lessonPreviewTarget == nil,
               audioLoadingID == nil, nativeSeekTicket == nil, readyGeneration == generation,
               let item = observedItem, player.currentItem === item,
               item.status == .readyToPlay else {
@@ -2715,7 +2850,7 @@ final class PlaybackService: NSObject {
 
     private func sampleNativeVideoClock() {
         enforceNativePlaybackPermission()
-        guard !continuousAudio.isSelected else { return }
+        guard !continuousAudio.isSelected, nativeSeekTicket == nil else { return }
         guard let item = observedItem else { return }
         #if DEBUG
         onDebugPeriodicCurrentItemReadAttempt?(ObjectIdentifier(item))
@@ -2737,7 +2872,7 @@ final class PlaybackService: NSObject {
                 preserveDisplayClock: actuallyPlaying)
             if actuallyPlaying { recoverMissingVideoImages() }
         }
-        if firstProgressGeneration != generation, item.currentTime().seconds >= 0.05 {
+        if firstProgressGeneration != generation, position >= 0.05 {
             firstProgressGeneration = generation; recordPlaybackEvent("clock50ms")
         }
         if historyGeneration != generation, intent.canPlay, position >= 0.05, player.rate > 0,
@@ -4088,6 +4223,7 @@ final class PlaybackService: NSObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.backgroundedAt = Date()
+                if let id = self.queue.currentID { self.finishLessonPreview(for: id) }
                 self.cancelFastForward()
                 self.applyPresentation(self.presentationPolicy.applicationDidEnterBackground())
                 self.recordDiagnostic(.appBackgrounded)
@@ -4103,7 +4239,9 @@ final class PlaybackService: NSObject {
                     guard let self, !Task.isCancelled, !self.presentationPolicy.applicationIsActive else { return }
                     _ = self.applyPresentation(self.presentationPolicy.backgroundVideoWindowExpired())
                     if !self.presentationPolicy.pictureInPictureIsActive {
-                        self.buffer.discardNext()
+                        // Keep at most the one queued lesson for lock-screen
+                        // navigation. Memory warnings still evict both neighbors.
+                        if self.current?.isElevitalityLesson != true { self.buffer.discardNext() }
                         self.continuousAudio.trimWindow(preserving: self.queue.currentID)
                         self.trimMediaCacheToCurrent()
                     }
@@ -4132,6 +4270,7 @@ final class PlaybackService: NSObject {
                 guard !self.continuousAudio.isSelected else { return }
                 self.buffer.synchronize()
                 guard note.object as? AVPlayerItem === self.player.currentItem else { return }
+                guard self.lessonPreviewTarget == nil else { return }
                 if self.isInteractingWithFeed { self.endedDuringScroll = true }
                 else if self.intent.canPlay { self.next(explicit: false) }
             }

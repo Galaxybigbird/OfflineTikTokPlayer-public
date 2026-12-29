@@ -77,8 +77,14 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
             XCTAssertTrue(service.player.currentItem === first)
         }
         service.pause()
+        var seeks = 0
+        service.onPlaybackEvent = { if $0.name == "lessonSeekIssued" { seeks += 1 } }
         for offset in 1...20 { service.seekElapsed(Double(offset)) }
+        XCTAssertEqual(service.clock.position, 24.25, accuracy: 0.01)
         try await until { abs(first.currentTime().seconds - 24.25) < 0.1 }
+        XCTAssertTrue((1...2).contains(seeks), "Keep only the in-flight seek and the latest target, got \(seeks)")
+        try await until { abs((service.debugDisplayedVideoPositionSeconds ?? 0) - 24.25) < 0.15 }
+        service.onPlaybackEvent = nil
         XCTAssertFalse(service.wantsToPlay)
         let preparedResolutions = resolutions
         let started = CACurrentMediaTime()
@@ -91,6 +97,40 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         XCTAssertEqual(resolutions, preparedResolutions, "No fresh URL negotiation on Next")
         XCTAssertGreaterThan(server.snapshot().ranges, 0)
         XCTAssertLessThan(try XCTUnwrap(service.player.currentItem).currentTime().seconds, 9)
+    }
+
+    func testLessonScrubPreviewsWhileHeldAndCommitsOnlyTheFinalTarget() async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        let service = try await courseService(fixture)
+        defer { service.pause() }
+        let movie = try XCTUnwrap(service.player.currentItem)
+        let id = try XCTUnwrap(service.queue.currentID)
+        XCTAssertTrue((movie.asset as? AVURLAsset)?.url.isFileURL == true)
+        service.setAudioOnly(false)
+        try await until { service.player.rate > 0 }
+        for offset in 1...120 {
+            service.previewLessonSeekElapsed(Double(offset) / 10, mediaID: id)
+        }
+        try await until { abs(movie.currentTime().seconds - 16.25) < 0.6 }
+        XCTAssertTrue(service.wantsToPlay)
+        XCTAssertEqual(service.player.rate, 0, "No snippets of audio during a drag")
+        service.seekElapsed(17.5)
+        try await until { abs(movie.currentTime().seconds - 21.75) < 0.3 && service.player.rate == 1 }
+        service.pause()
+        service.previewLessonSeekElapsed(22, mediaID: id)
+        service.seekElapsed(1.25)
+        try await until { abs(movie.currentTime().seconds - 5.5) < 0.1 }
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(movie.currentTime().seconds, 5.5, accuracy: 0.1, "Delayed previews must not override release")
+        XCTAssertEqual(service.player.rate, 0)
+        service.previewLessonSeekElapsed(18, mediaID: id)
+        service.next(autoplay: false)
+        try await until { !service.isLoading && service.player.currentItem !== movie }
+        service.previewLessonSeekElapsed(9, mediaID: id)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(try XCTUnwrap(service.player.currentItem).currentTime().seconds, 0, accuracy: 0.1)
+        XCTAssertFalse(service.wantsToPlay)
     }
 
     /// Exercise the same public catalog wire format and saved-media lookup as the app.
@@ -127,7 +167,9 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         service.setAudioOnly(true)
         service.start(playlistIDs: [fixture.playlist], at: lessons[0].id)
         try await until { !service.isLoading && service.clock.position > 0.08 &&
-            (stream ? service.player.rate > 0 : service.audioSnapshot.frame > 3_840) }
+            service.player.rate > 0 && (service.player.currentItem?.currentTime().seconds ?? 0) >= 4.2 }
+        XCTAssertFalse(service.player.isMuted)
+        XCTAssertFalse(service.audioEngineRunning, "Lesson playback must have only one audio clock")
         return service
     }
 
@@ -164,8 +206,11 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         let service = try await courseService(fixture)
         defer { service.pause() }
         service.seek(29.55)
+        let movie = try XCTUnwrap(service.player.currentItem)
+        XCTAssertTrue((movie.asset as? AVURLAsset)?.url.isFileURL == true)
         try await until { service.clock.position >= 4.2 && service.clock.position < 7 &&
-            service.audioSnapshot.frame >= 204_000 && service.audioSnapshot.frame < 336_000 }
+            movie.currentTime().seconds >= 4.2 && movie.currentTime().seconds < 7 && service.player.rate > 0 }
+        XCTAssertTrue(service.player.currentItem === movie)
         service.pause()
         let before = service.clock.position
         service.skip(forward: true)

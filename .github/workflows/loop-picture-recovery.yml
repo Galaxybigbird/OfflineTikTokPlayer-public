@@ -223,6 +223,7 @@ jobs:
           build_cases Fixed
           run_checked LessonTransport \
             "$phone_rel/testHTTPRepeatedLessonSeeksAndReusesThePreparedNextLesson" \
+            "$phone_rel/testLessonScrubPreviewsWhileHeldAndCommitsOnlyTheFinalTarget" \
             "$phone_rel/testAudioModeClaimsNowPlayingAndAdvertisesLessonTransport" \
             "$phone_rel/testLessonPiPSeeksTenSecondsAndPreservesPauseAndIntro" \
             "$phone_rel/testStreamedLessonUsesTrimOnStartAndRepeatAndSupportsFullRecording" \
