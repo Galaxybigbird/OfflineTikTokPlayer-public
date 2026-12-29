@@ -234,6 +234,9 @@ jobs:
             "$phone_rel/testRegularSkipNavigatesButDoubleTapSeeksInPlace" \
             "$phone_rel/testPiPSkipNavigatesHistoryAndOverridesRepeatOneWithoutTenSecondSeek" \
             "$phone_rel/testPiPSkipKeepsPausedStateAndAlwaysCompletesAtQueueEdges" || exit 1
+          run_checked LessonGestures \
+            "$shell/testAudioControlsAndDoubleTapsOnSavedLessons" \
+            "$shell/testRepeatedLessonDragsLandOnReleaseAndStayPaused" || exit 1
           gate_status=0
           # Run smooth A/V sync & real-TikTok-profile proofs first (also warming the simulator host),
           # then measure full-resolution 1080p60 cadence and streaming/continuity without capture overhead,
@@ -291,8 +294,6 @@ jobs:
             "$phone_rel/testNativePlayableSavedVideoSurvivesPCMPreparationRejection" \
             "$phone_rel/testKnownNativeSourceCannotBePreparedAgainByRepeatOneWarmup" || gate_status=1
           run_checked LibraryShellUI \
-            "$shell/testAudioControlsAndDoubleTapsOnSavedLessons" \
-            "$shell/testRepeatedLessonDragsLandOnReleaseAndStayPaused" \
             "$shell/testCourseSectionsAndOfflineSelectionKeepWebLessonsOutOfDownloads" \
             "$shell/testLibraryAndPlaybackSettingsAreReachable" \
             "$shell/testPersonalPlaylistPersistsAndActivityHasSeparateDestinations" \

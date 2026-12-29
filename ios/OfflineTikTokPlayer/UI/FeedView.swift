@@ -459,11 +459,43 @@ private struct LessonPositionSlider: UIViewRepresentable {
     let move: (Double, Bool) -> Void
     let step: (Double) -> Void
 
+    // Keep UIKit's slider appearance and accessibility. Use one plain control
+    // for touches so UISlider's thumb inset and pan recognizer cannot apply
+    // a second offset or send valueChanged after the finger lifts.
+    final class TouchTrack: UIControl {
+        override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            guard let slider = superview as? Control, slider.isEnabled else { return false }
+            slider.begin(at: touch)
+            return true
+        }
+        override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            (superview as? Control)?.update(at: touch, final: false)
+            return true
+        }
+        override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
+            (superview as? Control)?.update(at: touch, final: true)
+        }
+        override func cancelTracking(with event: UIEvent?) {
+            (superview as? Control)?.update(at: nil, final: true)
+        }
+    }
+
     final class Control: UISlider {
+        let input = TouchTrack()
         var move: ((Double, Bool) -> Void)?
         var step: ((Double) -> Void)?
         private var anchor: (finger: Double, position: Double)?
         var dragging: Bool { anchor != nil }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            input.frame = bounds
+        }
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+            guard isEnabled, isUserInteractionEnabled, !isHidden, alpha > 0.01,
+                  bounds.contains(point) else { return nil }
+            return input
+        }
 
         private func fraction(at touch: UITouch) -> Double {
             let x = (touch.location(in: self).x - bounds.minX) / max(1, bounds.width)
@@ -471,8 +503,7 @@ private struct LessonPositionSlider: UIViewRepresentable {
             return effectiveUserInterfaceLayoutDirection == .rightToLeft ? 1 - f : f
         }
 
-        override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
-            guard isEnabled else { return false }
+        func begin(at touch: UITouch) {
             let x = fraction(at: touch)
             // Grabbing the thumb off-center must not move a long lesson by
             // minutes. A touch elsewhere on the track seeks there directly.
@@ -481,57 +512,37 @@ private struct LessonPositionSlider: UIViewRepresentable {
             anchor = (x, onThumb ? Double(value) : x)
             isHighlighted = true
             update(at: touch, final: false)
-            return true
         }
 
-        override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
-            guard dragging else { return false }
-            update(at: touch, final: false)
-            return true
-        }
-
-        override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
-            update(at: touch, final: true)
-        }
-
-        override func cancelTracking(with event: UIEvent?) {
-            update(at: nil, final: true)
-        }
-
-        private func update(at touch: UITouch?, final: Bool) {
+        func update(at touch: UITouch?, final: Bool) {
             guard let anchor else { return }
             var target = Double(value)
             if let touch {
                 let x = fraction(at: touch)
-                // Map both sides of the grab point to the full remaining track,
-                // so the first and last frames are reachable from any start.
-                if x < anchor.finger {
-                    target = anchor.position * x / anchor.finger
-                } else if x > anchor.finger {
-                    target = anchor.position + (1 - anchor.position) * (x - anchor.finger) / (1 - anchor.finger)
-                } else {
-                    target = anchor.position
-                }
+                // Keep a stationary grab still. Fade any initial thumb offset
+                // out over a short drag so longer drags map to the whole track.
+                let span = min(0.20, x < anchor.finger ? anchor.finger : 1 - anchor.finger)
+                let weight = span > 0 ? max(0, 1 - abs(x - anchor.finger) / span) : 0
+                target = min(1, max(0, x + (anchor.position - anchor.finger) * weight))
             }
             value = Float(target)
             if final { self.anchor = nil; isHighlighted = false }
             move?(target, final)
         }
 
-        @objc func externalChange() {
-            if !dragging && isEnabled { move?(Double(value), true) }
-        }
         override func accessibilityIncrement() { if isEnabled { step?(5) } }
         override func accessibilityDecrement() { if isEnabled { step?(-5) } }
     }
 
     func makeUIView(context: Context) -> Control {
         let slider = Control(frame: .zero)
+        slider.input.isAccessibilityElement = false
+        slider.addSubview(slider.input)
+        slider.isAccessibilityElement = true
         slider.accessibilityLabel = "Playback position"
         slider.minimumTrackTintColor = .white
         slider.maximumTrackTintColor = .white.withAlphaComponent(0.3)
         slider.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        slider.addTarget(slider, action: #selector(Control.externalChange), for: .valueChanged)
         return slider
     }
 
