@@ -201,6 +201,11 @@ jobs:
             for attempt in 1 2 3; do
               rc=0
               run_cases "$phase" "$@" || rc=$?
+              if [[ "$phase" == LessonGestures || "$phase" == LessonDrags ]]; then
+                xcrun simctl spawn "$udid" log show --style compact --last 3m \
+                  --predicate 'subsystem == "OfflinePlayer.UIFixture" AND category == "LessonDrag"' \
+                  | grep 'LESSON_TOUCH' | tail -n 12 || true
+              fi
               if [[ -f "$work/$phase.log" ]]; then
                 grep -E '(LESSON_LATENCY|SMOOTH_SEEK_TEST|MODERATE_DRIFT_TEST|REAL_TIKTOK_24FPS|PRODUCTION_HD deliveredFPS|VIDEO_PRESENTATION |HTTP_PICTURE_BRIDGE|LOCAL_PICTURE_BRIDGE|AFTER_LOOP_HD)' "$work/$phase.log" | head -n 16 | while IFS= read -r line; do
                   echo "::notice title=$phase::${line:0:300}"
@@ -234,9 +239,10 @@ jobs:
             "$phone_rel/testRegularSkipNavigatesButDoubleTapSeeksInPlace" \
             "$phone_rel/testPiPSkipNavigatesHistoryAndOverridesRepeatOneWithoutTenSecondSeek" \
             "$phone_rel/testPiPSkipKeepsPausedStateAndAlwaysCompletesAtQueueEdges" || exit 1
-          run_checked LessonGestures \
-            "$shell/testAudioControlsAndDoubleTapsOnSavedLessons" \
+          run_checked LessonDrags \
             "$shell/testRepeatedLessonDragsLandOnReleaseAndStayPaused" || exit 1
+          run_checked LessonGestures \
+            "$shell/testAudioControlsAndDoubleTapsOnSavedLessons" || exit 1
           gate_status=0
           # Run smooth A/V sync & real-TikTok-profile proofs first (also warming the simulator host),
           # then measure full-resolution 1080p60 cadence and streaming/continuity without capture overhead,

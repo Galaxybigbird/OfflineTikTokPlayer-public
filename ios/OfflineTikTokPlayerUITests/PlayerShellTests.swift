@@ -239,8 +239,8 @@ final class PlayerShellTests: XCTestCase {
             let destination = slider.coordinate(withNormalizedOffset: CGVector(dx: end, dy: 0.5))
             finger.press(forDuration: 0.05, thenDragTo: destination)
             expectLessonTime(elapsed, expected, file: file, line: line)
-            let landed = slider.normalizedSliderPosition
-            print("LESSON_DRAG from=\(start) to=\(end) landed=\(landed)")
+            let landed = app.sliders["Playback position"].firstMatch.normalizedSliderPosition
+            print("LESSON_DRAG from=\(start) to=\(end) landed=\(landed) elapsed=\(elapsed.label)")
             XCTAssertEqual(Double(landed), Double(end), accuracy: 0.02, file: file, line: line)
         }
         slider.adjust(toNormalizedSliderPosition: 0.5)

@@ -1,6 +1,9 @@
 import SwiftUI
 import UIKit
 import PlayerCore
+#if DEBUG
+import OSLog
+#endif
 
 struct FeedView: View {
     @Environment(AppModel.self) private var app
@@ -462,39 +465,23 @@ private struct LessonPositionSlider: UIViewRepresentable {
     // Keep UIKit's slider appearance and accessibility. Use one plain control
     // for touches so UISlider's thumb inset and pan recognizer cannot apply
     // a second offset or send valueChanged after the finger lifts.
-    final class TouchTrack: UIControl {
-        override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
-            guard let slider = superview as? Control, slider.isEnabled else { return false }
-            slider.begin(at: touch)
-            return true
-        }
-        override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
-            (superview as? Control)?.update(at: touch, final: false)
-            return true
-        }
-        override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
-            (superview as? Control)?.update(at: touch, final: true)
-        }
-        override func cancelTracking(with event: UIEvent?) {
-            (superview as? Control)?.update(at: nil, final: true)
-        }
+    final class Indicator: UISlider {
+        var step: ((Double) -> Void)?
+
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
+        override func accessibilityIncrement() { if isEnabled { step?(5) } }
+        override func accessibilityDecrement() { if isEnabled { step?(-5) } }
     }
 
-    final class Control: UISlider {
-        let input = TouchTrack()
+    final class Control: UIControl {
+        let indicator = Indicator(frame: .zero)
         var move: ((Double, Bool) -> Void)?
-        var step: ((Double) -> Void)?
         private var anchor: (finger: Double, position: Double)?
         var dragging: Bool { anchor != nil }
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            input.frame = bounds
-        }
-        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-            guard isEnabled, isUserInteractionEnabled, !isHidden, alpha > 0.01,
-                  bounds.contains(point) else { return nil }
-            return input
+            indicator.frame = bounds
         }
 
         private func fraction(at touch: UITouch) -> Double {
@@ -503,20 +490,36 @@ private struct LessonPositionSlider: UIViewRepresentable {
             return effectiveUserInterfaceLayoutDirection == .rightToLeft ? 1 - f : f
         }
 
-        func begin(at touch: UITouch) {
+        override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            guard isEnabled else { return false }
             let x = fraction(at: touch)
             // Grabbing the thumb off-center must not move a long lesson by
             // minutes. A touch elsewhere on the track seeks there directly.
-            let thumb = thumbRect(forBounds: bounds, trackRect: trackRect(forBounds: bounds), value: value)
-            let onThumb = (thumb.minX...thumb.maxX).contains(touch.location(in: self).x)
-            anchor = (x, onThumb ? Double(value) : x)
-            isHighlighted = true
+            let track = indicator.trackRect(forBounds: indicator.bounds)
+            let thumb = indicator.thumbRect(forBounds: indicator.bounds, trackRect: track, value: indicator.value)
+            let onThumb = (thumb.minX...thumb.maxX).contains(touch.location(in: indicator).x)
+            anchor = (x, onThumb ? Double(indicator.value) : x)
+            indicator.isHighlighted = true
             update(at: touch, final: false)
+            return true
         }
 
-        func update(at touch: UITouch?, final: Bool) {
+        override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            update(at: touch, final: false)
+            return true
+        }
+
+        override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
+            update(at: touch, final: true)
+        }
+
+        override func cancelTracking(with event: UIEvent?) {
+            update(at: nil, final: true)
+        }
+
+        private func update(at touch: UITouch?, final: Bool) {
             guard let anchor else { return }
-            var target = Double(value)
+            var target = Double(indicator.value)
             if let touch {
                 let x = fraction(at: touch)
                 // Keep a stationary grab still. Fade any initial thumb offset
@@ -525,37 +528,45 @@ private struct LessonPositionSlider: UIViewRepresentable {
                 let weight = span > 0 ? max(0, 1 - abs(x - anchor.finger) / span) : 0
                 target = min(1, max(0, x + (anchor.position - anchor.finger) * weight))
             }
-            value = Float(target)
-            if final { self.anchor = nil; isHighlighted = false }
+            indicator.value = Float(target)
+            if final {
+                #if DEBUG
+                if ProcessInfo.processInfo.environment["COURSE_TEST_CATALOG"] != nil {
+                    let end = touch.map { fraction(at: $0) } ?? -1
+                    Logger(subsystem: "OfflinePlayer.UIFixture", category: "LessonDrag")
+                        .notice("LESSON_TOUCH from=\(anchor.finger, privacy: .public) end=\(end, privacy: .public) target=\(target, privacy: .public)")
+                }
+                #endif
+                self.anchor = nil
+                indicator.isHighlighted = false
+            }
             move?(target, final)
         }
-
-        override func accessibilityIncrement() { if isEnabled { step?(5) } }
-        override func accessibilityDecrement() { if isEnabled { step?(-5) } }
     }
 
     func makeUIView(context: Context) -> Control {
-        let slider = Control(frame: .zero)
-        slider.input.isAccessibilityElement = false
-        slider.addSubview(slider.input)
+        let control = Control(frame: .zero)
+        control.isAccessibilityElement = false
+        let slider = control.indicator
         slider.isAccessibilityElement = true
         slider.accessibilityLabel = "Playback position"
         slider.minimumTrackTintColor = .white
         slider.maximumTrackTintColor = .white.withAlphaComponent(0.3)
-        slider.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        return slider
+        control.addSubview(slider)
+        return control
     }
 
-    func updateUIView(_ slider: Control, context: Context) {
-        slider.move = enabled ? move : nil
-        slider.step = enabled ? step : nil
-        slider.isEnabled = enabled
-        if !slider.dragging { slider.value = Float(fraction) }
+    func updateUIView(_ control: Control, context: Context) {
+        control.move = enabled ? move : nil
+        control.indicator.step = enabled ? step : nil
+        control.isEnabled = enabled
+        control.indicator.isEnabled = enabled
+        if !control.dragging { control.indicator.value = Float(fraction) }
     }
 
-    static func dismantleUIView(_ slider: Control, coordinator: ()) {
-        slider.move = nil
-        slider.step = nil
+    static func dismantleUIView(_ control: Control, coordinator: ()) {
+        control.move = nil
+        control.indicator.step = nil
     }
 }
 
