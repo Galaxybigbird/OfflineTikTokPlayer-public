@@ -67,6 +67,10 @@ final class FeedPagingController<Content: View>: UIViewController, UIScrollViewD
         scroll.backgroundColor = .black; scroll.clipsToBounds = true
         scroll.isPagingEnabled = true; scroll.showsVerticalScrollIndicator = false
         scroll.showsHorizontalScrollIndicator = false
+        // A horizontal timeline drag should reach its thumb immediately.
+        // Vertical paging still owns a drag that starts on the video.
+        scroll.delaysContentTouches = false
+        scroll.isDirectionalLockEnabled = true
         scroll.contentInsetAdjustmentBehavior = .never
         scroll.delegate = self
         contact.cancelsTouchesInView = false
@@ -197,7 +201,13 @@ final class FeedPagingController<Content: View>: UIViewController, UIScrollViewD
         let updated = didSettle(captured, landed)
         guard serial == interactionSerial else { settling = false; return }
         latestWindow = updated
-        apply(updated)
+        // A tap or a scrub also ends a passive contact. Replacing every hosted
+        // root here competes with the seek and can interrupt the slider release.
+        let current = pages.firstIndex { $0.id == captured.current?.id } ?? 0
+        if updated != window || viewport != view.bounds.size ||
+            scroll.contentOffset.y != CGFloat(current) * scroll.bounds.height {
+            apply(updated)
+        }
         settling = false
         interactionChanged(false)
     }

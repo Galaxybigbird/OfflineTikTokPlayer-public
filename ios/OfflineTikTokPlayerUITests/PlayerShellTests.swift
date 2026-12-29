@@ -226,6 +226,11 @@ final class PlayerShellTests: XCTestCase {
         expectTime(before + 10)
         app.buttons["audio.rewind"].tap()
         expectTime(before)
+        let audioSlider = app.sliders["Playback position"]
+        audioSlider.adjust(toNormalizedSliderPosition: 0.5)
+        expectTime(15)
+        app.buttons["audio.rewind"].tap()
+        expectTime(5)
         XCTAssertEqual(playPause.label, "Play")
         app.buttons["audio.next"].tap()
         XCTAssertTrue(app.staticTexts["audio.title"].waitForExistence(timeout: 5))
@@ -235,6 +240,15 @@ final class PlayerShellTests: XCTestCase {
         if playPause.label == "Pause" { playPause.tap() }
         app.buttons["audio.video"].tap()
         XCTAssertTrue(app.buttons["player.clearDisplay"].waitForExistence(timeout: 8))
+        let videoSlider = app.sliders["Playback position"]
+        XCTAssertTrue(videoSlider.waitForExistence(timeout: 5))
+        videoSlider.adjust(toNormalizedSliderPosition: 0.5)
+        expectTime(15)
+        let center = videoSlider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let left = videoSlider.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5))
+        center.press(forDuration: 0.05, thenDragTo: left)
+        expectTime(6)
+        XCTAssertTrue(app.images["player.paused"].exists, "Dragging the video scrubber should preserve Pause")
         let origin = try XCTUnwrap(playbackSeconds(elapsed.label))
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.72, dy: 0.42)).doubleTap()
         expectTime(origin + 10)

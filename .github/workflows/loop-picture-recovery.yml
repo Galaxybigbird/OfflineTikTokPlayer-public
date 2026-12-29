@@ -225,6 +225,7 @@ jobs:
             "$phone_rel/testHTTPRepeatedLessonSeeksAndReusesThePreparedNextLesson" \
             "$phone_rel/testLessonScrubPreviewsWhileHeldAndCommitsOnlyTheFinalTarget" \
             "$phone_rel/testLessonRangeWindowIsBoundedAndRejectsTheWrongBytes" \
+            "$phone_rel/testMultiPageLessonRewindServesFreshDecoderFromMemory" \
             "$phone_rel/testLessonRangeFailureFallsBackToDirectPlaybackAtTheIntro" \
             "$phone_rel/testAudioModeClaimsNowPlayingAndAdvertisesLessonTransport" \
             "$phone_rel/testLessonPiPSeeksTenSecondsAndPreservesPauseAndIntro" \

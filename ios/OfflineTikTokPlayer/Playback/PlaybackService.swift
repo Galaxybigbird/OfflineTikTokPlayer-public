@@ -582,6 +582,7 @@ final class PlaybackService: NSObject {
     @ObservationIgnored private let preparePCM: PreparePCM
     @ObservationIgnored private var nativeAudioFallbackIDs = Set<String>()
     @ObservationIgnored private var directLessonIDs = Set<String>()
+    @ObservationIgnored private weak var preparingLesson: LessonStream?
     @ObservationIgnored private var usesNativeAudio = false
     @ObservationIgnored private var nativeSeekTicket: UInt64?
     @ObservationIgnored private var queuedLessonSeek: (seek: PlaybackTimeline.Seek, preview: Bool)?
@@ -997,7 +998,7 @@ final class PlaybackService: NSObject {
         endedDuringScroll = false
         let previous = queue.currentID
         guard let next = queue.next(explicit: explicit) else { pause(); return }
-        if explicit && autoplay { intent.requestPlay(); activateAudio() }
+        if explicit && autoplay { playAfterNavigation() }
         guard audioCommand == command else { return }
         if next == previous, player.currentItem != nil {
             let request = generation
@@ -1020,9 +1021,18 @@ final class PlaybackService: NSObject {
         guard audioCommand == command else { return }
         endedDuringScroll = false
         guard queue.previous() != nil else { seek(0); return }
-        if autoplay { intent.requestPlay(); activateAudio() }
+        if autoplay { playAfterNavigation() }
         guard audioCommand == command else { return }
         loadCurrent(preferRetainedPreviousStart: true)
+    }
+
+    private func playAfterNavigation() {
+        // Do not tear down valid playback permission and synchronously ask iOS
+        // for the same session again on an already-playing lesson transition.
+        if current?.isElevitalityLesson == true, usesNativeAudio, intent.canPlay,
+           player.timeControlStatus == .playing { return }
+        intent.requestPlay()
+        activateAudio()
     }
 
     func feedDidSettle(direction: Int) {
@@ -1216,6 +1226,10 @@ final class PlaybackService: NSObject {
         audioCheckTask?.cancel(); hasAudioTrack = nil
         isVideoReady = false
         if intent.canPlay { message = nil }
+        // A fast swipe can beat queue insertion. Hold on to the compressed
+        // pages already received while resolving Saved/online eligibility.
+        let preparing = preparingLesson
+        preparingLesson = nil
         warmTask?.cancel()
         clock.reset(position: position, duration: current?.duration ?? 0)
         isLoading = true
@@ -1314,7 +1328,7 @@ final class PlaybackService: NSObject {
                     guard self.generation == request else { return }
                     self.currentIsLocal = source.usesPCM
                     let playerItem = self.makePlayerItem(item, url: source.url, mastered: resolved.mastered,
-                        enhanced: resolved.enhanced, direct: forceRemote)
+                        enhanced: resolved.enhanced, direct: forceRemote, preparing: preparing)
                     playerItem.preferredForwardBufferDuration = self.activeForwardBuffer
                     var usePCM = source.usesPCM && !self.usesNativeTransport(item.id)
                     if usePCM {
@@ -2246,6 +2260,9 @@ final class PlaybackService: NSObject {
                     // Full-duration duplicate items avoid an end-notification seek for repeat-one.
                     // Never infer a trim point from a silent tail or catalog duration.
                     let playerItem = self.makePlayerItem(next, url: url, mastered: preparedSource.mastered, enhanced: preparedSource.enhanced)
+                    let preparing = LessonStream.attached(to: playerItem.asset)
+                    self.preparingLesson = preparing
+                    defer { if self.preparingLesson === preparing { self.preparingLesson = nil } }
                     playerItem.preferredForwardBufferDuration = next.isElevitalityLesson && !backgroundAudioOnly ? 6 : 3
                     let videoPreparation: ContinuousPictureInPicture.VideoResourcePreparation?
                     if local {
@@ -2596,7 +2613,7 @@ final class PlaybackService: NSObject {
     }
 
     private func makePlayerItem(_ media: MediaRecord, url: URL, mastered: Bool = false,
-                                enhanced: Bool = false, direct: Bool = false) -> AVPlayerItem {
+                                enhanced: Bool = false, direct: Bool = false, preparing: LessonStream? = nil) -> AVPlayerItem {
         let item: AVPlayerItem
         var streamable = url.scheme == "https"
         #if DEBUG
@@ -2605,7 +2622,7 @@ final class PlaybackService: NSObject {
         if media.isElevitalityLesson, streamable, !direct, !directLessonIDs.contains(media.id),
            let asset = enhanced ? media.preferredStream : media.asset, asset.byteSize > 0,
            asset.contentType.lowercased() == "video/mp4" {
-            let stream = LessonStream(url: url, size: asset.byteSize)
+            let stream = LessonStream.resolve(url: url, size: asset.byteSize, preparing: preparing)
             item = AVPlayerItem(asset: stream.makeAsset())
         } else {
             item = AVPlayerItem(url: url)

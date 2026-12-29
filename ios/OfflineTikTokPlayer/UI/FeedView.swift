@@ -456,6 +456,7 @@ struct SeekBar: View {
     let mediaID: String
     var showRemaining = false
     @State private var scrub = PlaybackScrub()
+    @State private var isScrubbing = false
     private var elapsed: Double { playback.playbackRange.elapsed(at: playback.clock.position) }
     private var duration: Double { playback.playbackRange.duration }
     private var displayedPosition: Double { min(max(0, scrub.position ?? elapsed), max(1, duration)) }
@@ -463,9 +464,10 @@ struct SeekBar: View {
         VStack(spacing: 0) {
             Slider(value: Binding(get: { displayedPosition }, set: { value in
                 scrub.update(value, mediaID: mediaID)
-                playback.previewLessonSeekElapsed(value, mediaID: mediaID)
+                if isScrubbing { playback.previewLessonSeekElapsed(value, mediaID: mediaID) }
             }),
                    in: 0...max(1, duration)) { editing in
+                isScrubbing = editing
                 if editing { scrub.begin(mediaID: mediaID, position: elapsed) }
                 else if let value = scrub.finish(mediaID: playback.queue.currentID ?? ""), playback.queue.currentID == mediaID {
                     playback.seekElapsed(value)
@@ -485,12 +487,16 @@ struct SeekBar: View {
                 Text(showRemaining ? "−" + time(duration - displayedPosition) : time(duration))
             }.font(.caption2.monospacedDigit()).foregroundStyle(.white.opacity(0.8))
         }
-        .onChange(of: playback.isLoading) { _, loading in if loading { scrub = PlaybackScrub() } }
-        .onChange(of: playback.queue.currentID) { _, _ in scrub = PlaybackScrub() }
+        .onChange(of: playback.isLoading) { _, loading in if loading { resetScrub() } }
+        .onChange(of: playback.queue.currentID) { _, _ in resetScrub() }
         .onDisappear {
             if scrub.position != nil { playback.finishLessonPreview(for: mediaID) }
-            scrub = PlaybackScrub()
+            resetScrub()
         }
+    }
+    private func resetScrub() {
+        scrub = PlaybackScrub()
+        isScrubbing = false
     }
     private func time(_ seconds: Double) -> String {
         let clamped = seconds.isFinite ? min(max(0, seconds), Double(Int.max / 2)) : 0

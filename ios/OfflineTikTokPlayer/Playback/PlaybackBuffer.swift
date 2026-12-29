@@ -33,8 +33,8 @@ final class PlaybackBuffer {
     }
     private var observation: NSKeyValueObservation?
     var didAdvance: ((Prepared) -> Void)?
-    var automaticAdvancementEnabled = true { didSet { updateEndAction() } }
-    var usesExternalClock = false { didSet { updateEndAction() } }
+    var automaticAdvancementEnabled = true { didSet { if oldValue != automaticAdvancementEnabled { updateEndAction() } } }
+    var usesExternalClock = false { didSet { if oldValue != usesExternalClock { updateEndAction() } } }
     var previousMediaID: String? { previous?.mediaID }
     #if DEBUG
     let debugSuppressesPlayerRendering: Bool

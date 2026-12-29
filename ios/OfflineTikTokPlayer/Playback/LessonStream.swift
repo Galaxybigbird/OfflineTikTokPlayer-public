@@ -82,6 +82,11 @@ final class LessonStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
 
     deinit { session.invalidateAndCancel() }
 
+    static func resolve(url: URL, size: Int64, preparing: LessonStream?) -> LessonStream {
+        if let preparing, preparing.url == url, preparing.size == size { return preparing }
+        return LessonStream(url: url, size: size)
+    }
+
     func makeAsset() -> AVURLAsset {
         // The synthetic URL is opaque even in AVFoundation diagnostics. The
         // loader delegate is weak, so bind its lifetime to this asset alone.

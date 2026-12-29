@@ -33,11 +33,11 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
             throw CatalogError.invalid("Playback must not wait on a complete download")
         }
         let buffer = PlaybackBuffer()
-        var resolutions = 0
+        var nextResolutions = 0
         let service = fixture.own(PlaybackService(library: fixture.library, downloads: fixture.downloads,
             cloud: fixture.cloud, bookmarkURL: fixture.bookmark, activateSession: {}, buffer: buffer,
             mediaCache: cache, resolveRemote: { asset in
-                resolutions += 1
+                if asset.fileName == "practice1.mp4" { nextResolutions += 1 }
                 try await Task.sleep(for: .milliseconds(400))
                 return base.appendingPathComponent(asset.fileName)
             }))
@@ -89,26 +89,66 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         service.onPlaybackEvent = nil
         // Re-open the same compressed media in a fresh decoder to ensure
         // AVPlayer's own decoded frames cannot hide a second network read.
-        let reads = server.snapshot().ranges
+        let reads = try XCTUnwrap(server.snapshot().rangesByPath["/practice0.mp4"])
         let secondView = stream.makeAsset()
         let duration = try await secondView.load(.duration)
         XCTAssertEqual(duration.seconds, 30, accuracy: 0.1)
-        XCTAssertEqual(server.snapshot().ranges, reads, "Re-reading the lesson header must hit the in-memory window")
+        XCTAssertEqual(server.snapshot().rangesByPath["/practice0.mp4"], reads, "Re-reading the lesson header must hit the in-memory window")
         let retainedBytes = await stream.debugRetainedBytes()
         XCTAssertGreaterThan(retainedBytes, 0)
         XCTAssertLessThanOrEqual(retainedBytes, 16 * 1_024 * 1_024)
         XCTAssertFalse(service.wantsToPlay)
-        let preparedResolutions = resolutions
+        service.play()
+        try await until { service.player.timeControlStatus == .playing }
+        var repeatedActivations = 0
+        service.onPlaybackEvent = { if $0.name == "activationRequested" { repeatedActivations += 1 } }
+        XCTAssertEqual(nextResolutions, 1, "Resolve the next URL once before navigation")
         let started = CACurrentMediaTime()
         service.next()
         XCTAssertTrue(service.player.currentItem === staged, "Next should adopt the actual warmed item synchronously")
         try await until { service.isVideoReady && (service.debugDisplayedVideoPositionSeconds ?? 0) >= 7.45 &&
             service.player.timeControlStatus == .playing }
-        print("LESSON_LATENCY nextPictureMs=\(Int((CACurrentMediaTime() - started) * 1000)) resolutions=\(resolutions)")
+        print("LESSON_LATENCY nextPictureMs=\(Int((CACurrentMediaTime() - started) * 1000)) nextResolutions=\(nextResolutions)")
         XCTAssertEqual(service.queue.currentID, lessons[1].id)
-        XCTAssertEqual(resolutions, preparedResolutions, "No fresh URL negotiation on Next")
+        XCTAssertEqual(nextResolutions, 1, "No fresh URL negotiation on Next")
+        XCTAssertEqual(repeatedActivations, 0, "A playing lesson already owns the audio session")
         XCTAssertGreaterThan(server.snapshot().ranges, 0)
         XCTAssertLessThan(try XCTUnwrap(service.player.currentItem).currentTime().seconds, 9)
+    }
+
+    func testMultiPageLessonRewindServesFreshDecoderFromMemory() async throws {
+        let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "test-motion-1080", withExtension: "mp4"))
+        let bytes = try Data(contentsOf: source)
+        XCTAssertGreaterThan(Int64(bytes.count), 6 * LessonStream.pageSize)
+        let server = try HTTPPlaybackFixtureServer(files: ["/motion.mp4": bytes])
+        let base = try await server.start()
+        defer { server.stop() }
+        let stream = LessonStream(url: base.appendingPathComponent("motion.mp4"), size: Int64(bytes.count))
+        XCTAssertTrue(LessonStream.resolve(url: base.appendingPathComponent("motion.mp4"),
+            size: Int64(bytes.count), preparing: stream) === stream)
+        XCTAssertFalse(LessonStream.resolve(url: base.appendingPathComponent("changed.mp4"),
+            size: Int64(bytes.count), preparing: stream) === stream)
+        XCTAssertFalse(LessonStream.resolve(url: base.appendingPathComponent("motion.mp4"),
+            size: Int64(bytes.count + 1), preparing: stream) === stream)
+        stream.setWindow(active: true)
+        func decode(_ position: Double) async throws {
+            let reader = AVAssetImageGenerator(asset: stream.makeAsset())
+            reader.requestedTimeToleranceBefore = .zero
+            reader.requestedTimeToleranceAfter = .zero
+            let frame = try await reader.image(at: CMTime(seconds: position, preferredTimescale: 600))
+            XCTAssertEqual(frame.actualTime.seconds, position, accuracy: 0.05)
+        }
+        try await decode(1.25)
+        try await decode(4.5)
+        let cold = server.snapshot().ranges
+        XCTAssertGreaterThan(cold, 1)
+        try await decode(1.25)
+        let warm = server.snapshot().ranges
+        XCTAssertEqual(warm, cold, "Decoded frames cannot be reused across these independent generators")
+        print("LESSON_LATENCY multiPageReads=\(cold) additionalReadsOnRewind=\(warm - cold)")
+        stream.setWindow(active: false, conservingMemory: true)
+        let trimmed = await stream.debugRetainedBytes()
+        XCTAssertLessThanOrEqual(trimmed, Int(2 * LessonStream.pageSize))
     }
 
     func testLessonRangeFailureFallsBackToDirectPlaybackAtTheIntro() async throws {

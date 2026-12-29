@@ -4,7 +4,10 @@ import Network
 /// Test-only, loopback-bound HTTP server. All state belongs to its serial queue;
 /// the only readable resources are the supplied, small synthetic fixture files.
 final class HTTPPlaybackFixtureServer: @unchecked Sendable {
-    struct Counts { var requests = 0; var ranges = 0; var bytes = 0; var stalled = 0 }
+    struct Counts {
+        var requests = 0, ranges = 0, bytes = 0, stalled = 0
+        var rangesByPath: [String: Int] = [:]
+    }
     private let queue = DispatchQueue(label: "HTTPPlaybackFixtureServer")
     private let listener: NWListener
     private let files: [String: Data]
@@ -128,6 +131,7 @@ final class HTTPPlaybackFixtureServer: @unchecked Sendable {
                 send(connection, status: "416 Range Not Satisfiable", fields: "Content-Range: bytes */\(file.count)\r\nContent-Length: 0\r\n", body: Data()); return
             }
             counts.ranges += 1; status = "206 Partial Content"
+            counts.rangesByPath[path, default: 0] += 1
             fields += "Content-Range: bytes \(lower)-\(upper - 1)/\(file.count)\r\n"
         }
         let body = first[0] == "HEAD" ? Data() : file.subdata(in: lower..<upper)
