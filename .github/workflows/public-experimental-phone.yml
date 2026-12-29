@@ -1,5 +1,5 @@
 name: Experimental owner phone build
-run-name: Owner-only audio controls and lesson timing (Build 40.9)
+run-name: Owner-only lesson seeking and faster navigation (Build 40.10)
 on:
   workflow_dispatch:
     inputs:
@@ -48,7 +48,7 @@ jobs:
       - name: Read frozen playback candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 95d1caa75814e2ee15a891609e7a1c5d54cd59c0
+          ref: 9e98c75dcfd5dc8aacb1786e1b26136341062f08
           fetch-depth: 2
           path: candidate
           persist-credentials: false
@@ -79,7 +79,7 @@ jobs:
       - name: Read frozen playback candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 95d1caa75814e2ee15a891609e7a1c5d54cd59c0
+          ref: 9e98c75dcfd5dc8aacb1786e1b26136341062f08
           fetch-depth: 2
           path: candidate
           persist-credentials: false

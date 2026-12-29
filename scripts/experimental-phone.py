@@ -10,16 +10,16 @@ import re
 import subprocess
 import sys
 import tempfile
-SOURCE_BASE = "acba3b519be44b3f543c9c9a0460a9d44a3721ea"
-SOURCE = "95d1caa75814e2ee15a891609e7a1c5d54cd59c0"
-APP_TREE = "b91048ad2a794a9be84b3c937019fd0e4b3df171"
-BASE_APP_TREE = "cb4a3a962dfbe8ffe10d7641e94470849477a2b8"
-CORE_TREE = "14372daed161cd368f02e5656da3b777e4ef0eae"
+SOURCE_BASE = "57c41caffeea9bbce1a42a80bb4309923a415862"
+SOURCE = "9e98c75dcfd5dc8aacb1786e1b26136341062f08"
+APP_TREE = "2f8cf365708080ea643fe6454a09b730f8bd74ae"
+BASE_APP_TREE = "61e681149bb0f4be6e885a0d692951f833363717"
+CORE_TREE = "d3a3d59031a25fb00739f90b1781e306135af83f"
 SIGNER_SHA = "ead74c3e3ca0938bdff58d4f09448ece01ac790388fda946bdc2e986f33d2e14"
 SOURCE_CHANGES = (
-    'ios/OfflineTikTokPlayer/Playback/PlaybackService.swift',
-    'ios/PlayerCore/Sources/PlayerCore/VideoImageProgress.swift',
-    'ios/PlayerCore/Tests/PlayerCoreTests/VideoImageProgressTests.swift',
+    '.github/workflows/loop-picture-recovery.yml',
+    'ios/OfflineTikTokPlayer/UI/FeedView.swift',
+    'ios/OfflineTikTokPlayerUITests/PlayerShellTests.swift',
 )
 REPOSITORY = "Galaxybigbird/OfflineTikTokPlayer-public"
 SECRETS = ("APPLE_CERTIFICATE_BASE64", "APPLE_CERTIFICATE_PASSWORD",
@@ -243,7 +243,8 @@ NATIVE_PROOFS = (
     (45216759712, "afad5c9e6fbb25d7cbd53d58033da912ea096ddc", ".github/workflows/loop-picture-recovery.yml", "codex/library-ui-overhaul"),
     (50443922406, "b7ef8b250b8636e2a74b7f8110a4d131198b90d4", ".github/workflows/loop-picture-recovery.yml", "fix/audio-silence-recovery"),
     (51595238513, "3b6fd0604757ba7ac81701f300c002e3fec629d3", ".github/workflows/loop-picture-recovery.yml", "feature/elevitality"),
-    (51695428564, SOURCE, ".github/workflows/loop-picture-recovery.yml", "feature/elevitality"),
+    (51695428564, "95d1caa75814e2ee15a891609e7a1c5d54cd59c0", ".github/workflows/loop-picture-recovery.yml", "feature/elevitality"),
+    (52583713122, SOURCE, ".github/workflows/loop-picture-recovery.yml", "feature/elevitality"),
 )
 
 
