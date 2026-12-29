@@ -7,6 +7,92 @@ import PlayerCore
 
 @MainActor
 final class PhonePlaybackReliabilityTests: XCTestCase {
+    /// Exercise actual range requests, the visible video surface and the default repeat mode.
+    /// Delay URL resolution so a cold handoff cannot pass as a prepared one.
+    func testHTTPRepeatedLessonSeeksAndReusesThePreparedNextLesson() async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        var files: [String: Data] = [:], lessons: [MediaRecord] = []
+        for (index, sourceID) in fixture.ids.enumerated() {
+            let source = try XCTUnwrap(fixture.savedURLs[sourceID])
+            let name = "practice\(index).mp4", hash = try AppFiles.hash(source)
+            files["/" + name] = try Data(contentsOf: source)
+            let asset = AssetReference(driveID: "fixture", itemID: sourceID, fileName: name,
+                byteSize: hash.size, sha256: hash.sha256, contentType: "video/mp4")
+            var lesson = MediaRecord(id: "elevitality:lesson:\(index + 1)", title: "Practice \(index)",
+                duration: 30, status: .ready, asset: asset)
+            lesson.lessonIntro = LessonIntro(sourceSHA256: asset.sha256, endSeconds: index == 0 ? 4.25 : 7.5)
+            lessons.append(lesson)
+        }
+        try fixture.library.install(LibraryCatalog(libraryID: "local:practice", media: lessons,
+            playlists: [PlaylistRecord(id: fixture.playlist, name: "Practice", itemIDs: lessons.map(\.id))]))
+        let server = try HTTPPlaybackFixtureServer(files: files)
+        let base = try await server.start()
+        addTeardownBlock { server.stop() }
+        let cache = try PlaybackMediaCache(directory: fixture.temporary.appendingPathComponent("stream"), byteLimit: 1) { _ in
+            throw CatalogError.invalid("Playback must not wait on a complete download")
+        }
+        let buffer = PlaybackBuffer()
+        var resolutions = 0
+        let service = fixture.own(PlaybackService(library: fixture.library, downloads: fixture.downloads,
+            cloud: fixture.cloud, bookmarkURL: fixture.bookmark, activateSession: {}, buffer: buffer,
+            mediaCache: cache, resolveRemote: { asset in
+                resolutions += 1
+                try await Task.sleep(for: .milliseconds(400))
+                return base.appendingPathComponent(asset.fileName)
+            }))
+        service.setAudioOnly(false)
+        service.skipLessonIntros = true
+        service.setRepeatMode(.one)
+        service.speakerSound = false
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let oldKey = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene), host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        service.surface.frame = host.view.bounds
+        host.view.addSubview(service.surface)
+        host.view.layoutIfNeeded()
+        defer { service.pause(); window.isHidden = true; window.rootViewController = nil; oldKey?.makeKey() }
+        try await until { fixture.downloads.network.isConnected }
+        service.start(playlistIDs: [fixture.playlist], at: lessons[0].id)
+        try await until { service.isVideoReady && (service.debugDisplayedVideoPositionSeconds ?? 0) > 4.25 }
+        try await until { buffer.nextMediaID != nil }
+        let first = try XCTUnwrap(service.player.currentItem)
+        let staged = try XCTUnwrap(service.player.items().dropFirst().first)
+        XCTAssertGreaterThanOrEqual(first.preferredForwardBufferDuration, 20)
+        XCTAssertEqual(buffer.nextMediaID, lessons[1].id, "Repeat-one must leave the explicit next lesson ready")
+        XCTAssertEqual(service.player.actionAtItemEnd, .pause)
+        for forward in [true, false] {
+            let target = service.playbackRange.skipping(forward: forward, from: service.clock.position)
+            let started = CACurrentMediaTime()
+            service.skip(forward: forward)
+            XCTAssertEqual(service.clock.position, target, accuracy: 0.05)
+            try await until {
+                guard let picture = service.debugDisplayedVideoPositionSeconds else { return false }
+                return abs(picture - target) < 0.65 && abs(first.currentTime().seconds - target) < 0.65
+                    && service.player.timeControlStatus == .playing
+            }
+            print("LESSON_LATENCY forward=\(forward) pictureMs=\(Int((CACurrentMediaTime() - started) * 1000))")
+            XCTAssertTrue(service.player.currentItem === first)
+        }
+        service.pause()
+        for offset in 1...20 { service.seekElapsed(Double(offset)) }
+        try await until { abs(first.currentTime().seconds - 24.25) < 0.1 }
+        XCTAssertFalse(service.wantsToPlay)
+        let preparedResolutions = resolutions
+        let started = CACurrentMediaTime()
+        service.next()
+        XCTAssertTrue(service.player.currentItem === staged, "Next should adopt the actual warmed item synchronously")
+        try await until { service.isVideoReady && (service.debugDisplayedVideoPositionSeconds ?? 0) >= 7.45 &&
+            service.player.timeControlStatus == .playing }
+        print("LESSON_LATENCY nextPictureMs=\(Int((CACurrentMediaTime() - started) * 1000)) resolutions=\(resolutions)")
+        XCTAssertEqual(service.queue.currentID, lessons[1].id)
+        XCTAssertEqual(resolutions, preparedResolutions, "No fresh URL negotiation on Next")
+        XCTAssertGreaterThan(server.snapshot().ranges, 0)
+        XCTAssertLessThan(try XCTUnwrap(service.player.currentItem).currentTime().seconds, 9)
+    }
+
     /// Exercise the same public catalog wire format and saved-media lookup as the app.
     private func courseService(_ fixture: SelectionVideoFixture, stream: Bool = false) async throws -> PlaybackService {
         var lessons: [MediaRecord] = []
