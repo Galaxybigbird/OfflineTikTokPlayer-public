@@ -1,53 +1,17 @@
 import AVFoundation
 import Foundation
 import ObjectiveC
+import PlayerCore
 import UniformTypeIdentifiers
 
 /// A small, volatile window of the original MP4. AVFoundation still selects the
 /// samples and decodes the movie. No file, URL cache, cookies or new credentials.
 /// All mutable stream state and delegate callbacks share one serial queue.
 final class LessonStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
-    static let pageSize: Int64 = 512 * 1_024
-    private static func base(_ offset: Int64) -> Int64 { offset - offset % pageSize }
-
-    struct Window {
-        var limit: Int
-        private var pages: [Int64: Data] = [:]
-        private var recent: [Int64] = []
-        init(limit: Int) { self.limit = limit }
-        var byteCount: Int { pages.values.reduce(0) { $0 + $1.count } }
-        func length(at base: Int64) -> Int64 { Int64(pages[base]?.count ?? 0) }
-
-        private mutating func touch(_ base: Int64) {
-            if recent.last == base { return }
-            recent.removeAll { $0 == base }
-            recent.append(base)
-        }
-        mutating func append(_ data: Data, at offset: Int64) {
-            let base = LessonStream.base(offset)
-            guard base + length(at: base) == offset, Int64(data.count) <= pageSize - (offset - base) else { return }
-            pages[base, default: Data()].append(data)
-            touch(base)
-        }
-        mutating func read(from offset: Int64, to end: Int64) -> Data? {
-            let base = LessonStream.base(offset)
-            guard let page = pages[base], offset >= 0, end > offset else { return nil }
-            let lower = Int(offset - base), upper = Int(min(end - base, Int64(page.count)))
-            guard lower < upper else { return nil }
-            touch(base)
-            return page.subdata(in: lower..<upper)
-        }
-        mutating func trim(protecting inFlight: Set<Int64>) {
-            while pages.count > limit, let base = recent.first(where: { !inFlight.contains($0) }) {
-                recent.removeAll { $0 == base }
-                pages[base] = nil
-            }
-        }
-    }
-
     private struct Flight {
         let task: URLSessionDataTask
         let range: Range<Int64>
+        var cursor: Int64
     }
     private static let scheme = "offline-lesson"
     private final class Association: Sendable {}
@@ -57,9 +21,10 @@ final class LessonStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
     private let size: Int64
     private let queue = DispatchQueue(label: "Playback.LessonStream", qos: .userInitiated)
     private let session: URLSession
-    private var window = Window(limit: 6)
+    private var window = LessonByteWindow(limit: 24)
     private var requests: [ObjectIdentifier: AVAssetResourceLoadingRequest] = [:]
-    private var flights: [Int64: Flight] = [:]
+    private var flights: [Int: Flight] = [:]
+    private var receivingPages: Set<Int64> { Set(flights.values.map { LessonByteWindow.base($0.cursor) }) }
 
     init(url: URL, size: Int64) {
         self.url = url
@@ -104,8 +69,9 @@ final class LessonStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
     func setWindow(active: Bool, conservingMemory: Bool = false) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.window.limit = conservingMemory ? 2 : (active ? 32 : 6)
-            self.window.trim(protecting: Set(self.flights.keys))
+            let megabytes = conservingMemory ? 1 : (active ? 16 : 3)
+            self.window.limit = megabytes * 1_024 * 1_024 / Int(LessonByteWindow.pageSize)
+            self.window.trim(protecting: self.receivingPages)
         }
     }
 
@@ -142,7 +108,7 @@ final class LessonStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
     /// Share an in-flight page across probes, playback and seeks. Serve data
     /// incrementally as it arrives, without waiting for a complete page.
     private func serve() {
-        var needed = Set<Int64>()
+        var needed: [Int64: Int64] = [:]
         for (id, request) in requests {
             guard !request.isCancelled, !request.isFinished, let data = request.dataRequest else {
                 requests[id] = nil
@@ -159,36 +125,40 @@ final class LessonStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
                 requests[id] = nil
                 request.finishLoading()
             } else {
-                needed.insert(Self.base(cursor))
+                let page = LessonByteWindow.base(cursor)
+                needed[page] = max(needed[page] ?? 0, end)
             }
         }
-        for (page, flight) in flights where !needed.contains(page) {
-            flights[page] = nil
-            flight.task.cancel()
+        for (id, flight) in flights {
+            if flight.cursor == flight.range.upperBound {
+                flights[id] = nil
+            } else if needed[LessonByteWindow.base(flight.cursor)] == nil {
+                // Finish the tail of a short metadata probe if there's no
+                // competing seek. Never carry a long obsolete transfer.
+                if needed.isEmpty && flight.range.upperBound - flight.cursor <= LessonByteWindow.pageSize { continue }
+                flights[id] = nil
+                flight.task.cancel()
+            }
         }
-        for page in needed where flights[page] == nil && flights.count < 2 {
-            let first = page + window.length(at: page)
-            let end = page + min(Self.pageSize, size - page)
-            guard first < end else { continue }
+        for (page, target) in needed where flights.count < 2 {
+            guard let range = window.missingRange(page: page, through: target, size: size,
+                occupied: flights.values.map(\.range)) else { continue }
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-            request.setValue("bytes=\(first)-\(end - 1)", forHTTPHeaderField: "Range")
+            request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             let task = session.dataTask(with: request)
-            flights[page] = Flight(task: task, range: first..<end)
+            flights[task.taskIdentifier] = Flight(task: task, range: range, cursor: range.lowerBound)
             task.resume()
         }
-        window.trim(protecting: Set(flights.keys))
+        window.trim(protecting: receivingPages)
     }
 
-    static func matches(range: Range<Int64>, size: Int64, status: Int, header: String?) -> Bool {
-        status == 206 && header?.lowercased() == "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(size)"
-    }
-
-    private func fail(_ page: Int64) {
-        flights.removeValue(forKey: page)?.task.cancel()
+    private func fail(_ task: URLSessionTask) {
+        guard let flight = flights.removeValue(forKey: task.taskIdentifier) else { return }
+        task.cancel()
         for (id, request) in requests {
             guard let data = request.dataRequest,
-                  Self.base(max(data.requestedOffset, data.currentOffset)) == page else { continue }
+                  flight.range.contains(max(data.requestedOffset, data.currentOffset)) else { continue }
             requests[id] = nil
             if !request.isCancelled { request.finishLoading(with: URLError(.badServerResponse)) }
         }
@@ -201,31 +171,30 @@ final class LessonStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
         weak var owner: LessonStream?
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                         completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
-            guard let owner, let (page, flight) = owner.flights.first(where: { $0.value.task === dataTask }) else {
+            guard let owner, let flight = owner.flights[dataTask.taskIdentifier] else {
                 completionHandler(.cancel); return
             }
-            guard let http = response as? HTTPURLResponse, LessonStream.matches(range: flight.range, size: owner.size,
+            guard let http = response as? HTTPURLResponse,
+                  (http.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() == "identity",
+                  LessonByteWindow.matches(range: flight.range, size: owner.size,
                 status: http.statusCode, header: http.value(forHTTPHeaderField: "Content-Range")) else {
                 completionHandler(.cancel)
-                owner.fail(page)
+                owner.fail(dataTask)
                 return
             }
             completionHandler(.allow)
         }
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            guard let owner, let (page, flight) = owner.flights.first(where: { $0.value.task === dataTask }) else { return }
-            let offset = page + owner.window.length(at: page)
-            guard Int64(data.count) <= flight.range.upperBound - offset else { owner.fail(page); return }
-            owner.window.append(data, at: offset)
+            guard let owner, let flight = owner.flights[dataTask.taskIdentifier] else { return }
+            guard Int64(data.count) <= flight.range.upperBound - flight.cursor,
+                  owner.window.append(data, at: flight.cursor) else { owner.fail(dataTask); return }
+            owner.flights[dataTask.taskIdentifier]?.cursor += Int64(data.count)
             owner.serve()
         }
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            guard let owner, let (page, flight) = owner.flights.first(where: { $0.value.task === task }) else { return }
-            guard error == nil, page + owner.window.length(at: page) == flight.range.upperBound else {
-                owner.fail(page); return
-            }
-            owner.flights[page] = nil
-            owner.serve()
+            // Completed ranges were retired as soon as their last bytes
+            // arrived. Only a short or failed response can remain here.
+            owner?.fail(task)
         }
     }
 }

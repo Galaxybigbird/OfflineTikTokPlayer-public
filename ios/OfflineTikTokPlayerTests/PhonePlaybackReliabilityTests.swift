@@ -119,7 +119,7 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
     func testMultiPageLessonRewindServesFreshDecoderFromMemory() async throws {
         let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "test-motion-1080", withExtension: "mp4"))
         let bytes = try Data(contentsOf: source)
-        XCTAssertGreaterThan(Int64(bytes.count), 6 * LessonStream.pageSize)
+        XCTAssertGreaterThan(Int64(bytes.count), 6 * LessonByteWindow.pageSize)
         let server = try HTTPPlaybackFixtureServer(files: ["/motion.mp4": bytes])
         let base = try await server.start()
         defer { server.stop() }
@@ -148,7 +148,7 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         print("LESSON_LATENCY multiPageReads=\(cold) additionalReadsOnRewind=\(warm - cold)")
         stream.setWindow(active: false, conservingMemory: true)
         let trimmed = await stream.debugRetainedBytes()
-        XCTAssertLessThanOrEqual(trimmed, Int(2 * LessonStream.pageSize))
+        XCTAssertLessThanOrEqual(trimmed, 1_024 * 1_024)
     }
 
     func testLessonRangeFailureFallsBackToDirectPlaybackAtTheIntro() async throws {
@@ -187,34 +187,6 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         let item = try XCTUnwrap(service.player.currentItem)
         XCTAssertNil(LessonStream.attached(to: item.asset))
         XCTAssertEqual((item.asset as? AVURLAsset)?.url.host, "localhost")
-    }
-
-    func testLessonRangeWindowIsBoundedAndRejectsTheWrongBytes() async throws {
-        let perPage = LessonStream.pageSize
-        let size = perPage * 40 + 53
-        XCTAssertTrue(LessonStream.matches(range: 0..<perPage, size: size, status: 206,
-            header: "bytes 0-\(perPage - 1)/\(size)"))
-        XCTAssertFalse(LessonStream.matches(range: 0..<perPage, size: size, status: 200, header: nil))
-        XCTAssertFalse(LessonStream.matches(range: 0..<perPage, size: size, status: 206,
-            header: "bytes 1-\(perPage)/\(size)"))
-        XCTAssertFalse(LessonStream.matches(range: 0..<perPage, size: size, status: 206,
-            header: "bytes 0-\(perPage - 1)/\(size + 1)"))
-        var window = LessonStream.Window(limit: 3)
-        for page in 0..<40 {
-            let start = Int64(page) * perPage
-            window.append(Data(repeating: UInt8(page), count: Int(perPage)), at: start)
-            window.trim(protecting: [])
-            XCTAssertLessThanOrEqual(window.byteCount, 3 * Int(perPage))
-        }
-        XCTAssertNil(window.read(from: 0, to: 7))
-        XCTAssertEqual(window.read(from: 37 * perPage + 2, to: 37 * perPage + 5), Data([37, 37, 37]))
-        window.append(Data(repeating: 40, count: 53), at: 40 * perPage)
-        window.trim(protecting: [])
-        XCTAssertNil(window.read(from: 38 * perPage, to: 39 * perPage), "Keep the page recently read on rewind")
-        XCTAssertEqual(window.read(from: size - 2, to: size), Data([40, 40]))
-        window.limit = 1
-        window.trim(protecting: [])
-        XCTAssertEqual(window.byteCount, 53)
     }
 
     func testLessonScrubPreviewsWhileHeldAndCommitsOnlyTheFinalTarget() async throws {
