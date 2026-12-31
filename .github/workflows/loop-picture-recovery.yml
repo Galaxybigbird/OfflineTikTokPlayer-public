@@ -228,6 +228,7 @@ jobs:
           build_cases Fixed
           run_checked LessonRecovery \
             "$phone_rel/testMidPlaybackDisconnectKeepsLessonPictureClockAndPlayerItem" \
+            "$phone_rel/testMidPlaybackSilentConnectionResumesPictureWithoutUserInput" \
             "$phone_rel/testBufferedLessonQuicklyResumesSystemPauseButHonorsUserAndInterruption" \
             "$phone_rel/testLessonResumesInterruptedRangeWithoutReopening" \
             "$phone_rel/testLessonRetriesTemporaryServiceFailureWithoutReopening" \

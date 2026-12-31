@@ -85,6 +85,14 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
     }
 
     func testMidPlaybackDisconnectKeepsLessonPictureClockAndPlayerItem() async throws {
+        try await exerciseMidPlaybackCut(silent: false)
+    }
+
+    func testMidPlaybackSilentConnectionResumesPictureWithoutUserInput() async throws {
+        try await exerciseMidPlaybackCut(silent: true)
+    }
+
+    private func exerciseMidPlaybackCut(silent: Bool) async throws {
         let fixture = try await SelectionVideoFixture(test: self)
         defer { fixture.remove() }
         let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "test-motion-1080", withExtension: "mp4"))
@@ -117,9 +125,10 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         host.view.addSubview(service.surface)
         host.view.layoutIfNeeded()
         defer { service.pause(); window.isHidden = true; window.rootViewController = nil; oldKey?.makeKey() }
+        var longestGap = 0.0
         defer {
             let counts = server.snapshot()
-            print("LESSON_RESUME midplay cut=\(counts.cutOffset ?? -1) refreshes=\(refreshes) ranges=\(counts.starts)")
+            print("LESSON_RESUME midplay silent=\(silent) gapMs=\(Int(longestGap * 1000)) cut=\(counts.cutOffset ?? -1) refreshes=\(refreshes) ranges=\(counts.starts)")
         }
         service.setAudioOnly(false)
         service.setRepeatMode(.one)
@@ -130,9 +139,18 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
             (service.debugDisplayedVideoPositionSeconds ?? 0) > 0.12 && server.snapshot().cutOffset != nil }
         let active = try XCTUnwrap(service.player.currentItem)
         let cut = try XCTUnwrap(server.snapshot().cutOffset)
-        server.releaseCut()
-        try await until { service.player.timeControlStatus == .playing &&
-            (service.debugDisplayedVideoPositionSeconds ?? 0) > 4.1 }
+        var lastFrame = service.debugDisplayedVideoPositionSeconds ?? 0
+        var lastChange = CACurrentMediaTime()
+        server.releaseCut(leaveSocketOpen: silent)
+        try await until {
+            let now = CACurrentMediaTime()
+            let frame = service.debugDisplayedVideoPositionSeconds ?? 0
+            longestGap = max(longestGap, now - lastChange)
+            if frame > lastFrame { lastFrame = frame; lastChange = now }
+            return service.player.timeControlStatus == .playing && frame > 4.1
+        }
+        XCTAssertEqual(server.snapshot().stalled, silent ? 1 : 0)
+        XCTAssertLessThan(longestGap, 2.5, "A single silent response must not freeze playback until the source watchdog")
         XCTAssertTrue(server.snapshot().starts.contains(cut), "Continue after the last byte received from the original request")
         XCTAssertTrue(service.player.currentItem === active, "A brief outage should not replace the playing decoder")
         XCTAssertGreaterThan(active.currentTime().seconds, 4)

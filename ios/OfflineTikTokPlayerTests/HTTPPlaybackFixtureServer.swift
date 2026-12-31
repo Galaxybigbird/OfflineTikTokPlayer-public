@@ -73,12 +73,12 @@ final class HTTPPlaybackFixtureServer: @unchecked Sendable {
 
     func snapshot() -> Counts { queue.sync { counts } }
 
-    func releaseCut() {
+    func releaseCut(leaveSocketOpen: Bool = false) {
         queue.sync {
             cutReleased = true
             if let (connection, status, fields, bytes) = heldCut {
                 heldCut = nil
-                send(connection, status: status, fields: fields, body: bytes)
+                send(connection, status: status, fields: fields, body: bytes, leaveSocketOpen: leaveSocketOpen)
             }
         }
     }
@@ -188,9 +188,16 @@ final class HTTPPlaybackFixtureServer: @unchecked Sendable {
         send(connection, status: status, fields: fields, body: body)
     }
 
-    private func send(_ connection: NWConnection, status: String, fields: String, body: Data) {
+    private func send(_ connection: NWConnection, status: String, fields: String, body: Data,
+                      leaveSocketOpen: Bool = false) {
         var payload = Data("HTTP/1.1 \(status)\r\n\(fields)Connection: close\r\n\r\n".utf8)
         payload.append(body)
+        if leaveSocketOpen {
+            // Send a valid prefix and then go silent, without a TCP close.
+            counts.stalled += 1
+            connection.send(content: payload, completion: .contentProcessed { _ in })
+            return
+        }
         connection.send(content: payload, contentContext: .finalMessage, isComplete: true,
             completion: .contentProcessed { [weak self] _ in self?.close(connection) })
     }
