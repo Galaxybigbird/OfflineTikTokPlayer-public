@@ -11,6 +11,7 @@ final class LessonStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
     private struct Flight {
         let task: URLSessionDataTask
         let range: Range<Int64>
+        let isRetry: Bool
         var cursor: Int64
     }
     private static let scheme = "offline-lesson"
@@ -35,7 +36,6 @@ final class LessonStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
         config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil
         config.httpMaximumConnectionsPerHost = 2
-        config.timeoutIntervalForRequest = 10
         let callbacks = OperationQueue()
         callbacks.maxConcurrentOperationCount = 1
         callbacks.underlyingQueue = queue
@@ -135,7 +135,7 @@ final class LessonStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
             } else if needed[LessonByteWindow.base(flight.cursor)] == nil {
                 // Finish the tail of a short metadata probe if there's no
                 // competing seek. Never carry a long obsolete transfer.
-                if needed.isEmpty && flight.range.upperBound - flight.cursor <= LessonByteWindow.pageSize { continue }
+                if needed.isEmpty && !flight.isRetry && flight.range.upperBound - flight.cursor <= LessonByteWindow.pageSize { continue }
                 flights[id] = nil
                 flight.task.cancel()
             }
@@ -143,19 +143,49 @@ final class LessonStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
         for (page, target) in needed where flights.count < 2 {
             guard let range = window.missingRange(page: page, through: target, size: size,
                 occupied: flights.values.map(\.range)) else { continue }
-            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-            request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
-            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-            let task = session.dataTask(with: request)
-            flights[task.taskIdentifier] = Flight(task: task, range: range, cursor: range.lowerBound)
-            task.resume()
+            fetch(range)
         }
         window.trim(protecting: receivingPages)
     }
 
-    private func fail(_ task: URLSessionTask) {
+    private func fetch(_ range: Range<Int64>, retryAfter delay: TimeInterval? = nil) {
+        // Incoming data resets the idle timeout. Allow extra time on the
+        // second attempt while staying inside the player's 12s watchdog.
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
+                                 timeoutInterval: delay == nil ? 2 : 6)
+        request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let task = session.dataTask(with: request)
+        let id = task.taskIdentifier
+        flights[id] = Flight(task: task, range: range, isRetry: delay != nil, cursor: range.lowerBound)
+        guard let delay, delay > 0 else { task.resume(); return }
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, let flight = self.flights[id] else { return }
+            if self.hasDemand(in: flight.range) { flight.task.resume() }
+            else {
+                self.flights[id] = nil
+                flight.task.cancel()
+                self.serve()
+            }
+        }
+    }
+
+    private func hasDemand(in range: Range<Int64>) -> Bool {
+        requests.values.contains { request in
+            guard !request.isCancelled, !request.isFinished, let data = request.dataRequest else { return false }
+            return range.contains(max(data.requestedOffset, data.currentOffset))
+        }
+    }
+
+    private func fail(_ task: URLSessionTask, retryAfter delay: TimeInterval? = nil) {
         guard let flight = flights.removeValue(forKey: task.taskIdentifier) else { return }
         task.cancel()
+        // A seek or a change of lesson can cancel an outstanding read. Only
+        // retry while the same decoder is still waiting for these bytes.
+        if let delay, !flight.isRetry, flight.cursor < flight.range.upperBound, hasDemand(in: flight.range) {
+            fetch(flight.cursor..<flight.range.upperBound, retryAfter: delay)
+            return
+        }
         for (id, request) in requests {
             guard let data = request.dataRequest,
                   flight.range.contains(max(data.requestedOffset, data.currentOffset)) else { continue }
@@ -173,6 +203,13 @@ final class LessonStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
                         completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
             guard let owner, let flight = owner.flights[dataTask.taskIdentifier] else {
                 completionHandler(.cancel); return
+            }
+            if let http = response as? HTTPURLResponse,
+               [408, 500, 502, 503, 504].contains(http.statusCode),
+               http.value(forHTTPHeaderField: "Retry-After") == nil {
+                completionHandler(.cancel)
+                owner.fail(dataTask, retryAfter: 0.2)
+                return
             }
             guard let http = response as? HTTPURLResponse,
                   (http.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() == "identity",
@@ -194,7 +231,16 @@ final class LessonStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             // Completed ranges were retired as soon as their last bytes
             // arrived. Only a short or failed response can remain here.
-            owner?.fail(task)
+            guard let owner, owner.flights[task.taskIdentifier] != nil else { return }
+            if let error {
+                guard let code = (error as? URLError)?.code,
+                      [URLError.Code.timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost,
+                       .dnsLookupFailed, .notConnectedToInternet].contains(code) else {
+                    owner.fail(task)
+                    return
+                }
+            }
+            owner.fail(task, retryAfter: 0)
         }
     }
 }

@@ -659,7 +659,13 @@ final class PlaybackService: NSObject {
     @ObservationIgnored private var audioRecoveryForceRestart = false
     @ObservationIgnored private var audioRecoveryAfter = 0.0
     @ObservationIgnored private var audioRecoveryAttempt = 0
-    @ObservationIgnored private var nativeSilenceSince: (request: Int, item: ObjectIdentifier, since: Double)?
+    private struct NativeStop {
+        let request: Int, item: ObjectIdentifier
+        var since: Double
+        var nextBufferCheck = 0.0
+        var triedBufferedResume = false
+    }
+    @ObservationIgnored private var nativeSilenceSince: NativeStop?
     private static let audioRecoveryMessage = "Waiting for audio to become available…"
     private struct AudioRecoveryOwner: Equatable {
         let command: UUID, request: Int, mediaID: String?
@@ -2732,23 +2738,55 @@ final class PlaybackService: NSObject {
               item.status == .readyToPlay else {
             nativeSilenceSince = nil; return false
         }
-        guard player.timeControlStatus == .paused, player.rate == 0 else {
-            nativeSilenceSince = nil; return false
-        }
-        let position = item.currentTime().seconds
-        if clock.duration > 0, position.isFinite, position >= clock.duration - 0.1 {
+        let status = player.timeControlStatus
+        let paused = status == .paused && player.rate == 0
+        guard paused || (status == .waitingToPlayAtSpecifiedRate && current?.isElevitalityLesson == true) else {
             nativeSilenceSince = nil; return false
         }
         let now = ProcessInfo.processInfo.systemUptime
         let itemID = ObjectIdentifier(item)
-        guard let previous = nativeSilenceSince, previous.request == generation, previous.item == itemID else {
-            nativeSilenceSince = (generation, itemID, now)
+        guard var stop = nativeSilenceSince, stop.request == generation, stop.item == itemID else {
+            nativeSilenceSince = NativeStop(request: generation, item: itemID, since: now, nextBufferCheck: now + 0.22)
             return false
         }
-        guard now - previous.since >= 1 else { return false }
-        nativeSilenceSince = (generation, itemID, now)
+        guard now >= stop.nextBufferCheck else { return false }
+        let position = item.currentTime().seconds
+        if clock.duration > 0, position.isFinite, position >= clock.duration - 0.1 {
+            nativeSilenceSince = nil; return false
+        }
+        // A buffered lesson can resume on its existing clock. Don't restart
+        // the audio session for a short pause, or repeatedly force an empty
+        // player to run while AVFoundation is waiting for real media.
+        stop.nextBufferCheck = now + 0.12
+        if !stop.triedBufferedResume, current?.isElevitalityLesson == true,
+           position.isFinite, position >= playbackRange.start - 0.05,
+           currentIsLocal || hasLessonPlaybackBuffer(item, at: position) {
+            guard generation == stop.request, observedItem === item, player.currentItem === item,
+                  intent.canPlay, lessonPreviewTarget == nil, nativeSeekTicket == nil,
+                  player.timeControlStatus != .playing else { return false }
+            stop.triedBufferedResume = true
+            nativeSilenceSince = stop
+            player.playImmediately(atRate: transportRate)
+            recordPlaybackEvent("lessonBufferedResume")
+            return true
+        }
+        nativeSilenceSince = stop
+        guard paused, now - stop.since >= 1 else { return false }
+        nativeSilenceSince?.since = now
         requestAudioOutputRecovery()
         return retryAudioOutputIfNeeded()
+    }
+
+    private func hasLessonPlaybackBuffer(_ item: AVPlayerItem, at position: Double) -> Bool {
+        guard !item.isPlaybackBufferEmpty else { return false }
+        if item.isPlaybackBufferFull { return true }
+        // A distant range retained after a seek doesn't cover the current frame.
+        let required = Double(transportRate) * 1.25
+        return item.loadedTimeRanges.contains { value in
+            let range = value.timeRangeValue, end = CMTimeRangeGetEnd(range).seconds
+            guard range.start.seconds <= position + 0.03, end > position else { return false }
+            return end - position >= required || (clock.duration > 0 && end >= clock.duration - 0.05)
+        }
     }
 
     private func sampleContinuousAudio(handleEnd: Bool = true) {
