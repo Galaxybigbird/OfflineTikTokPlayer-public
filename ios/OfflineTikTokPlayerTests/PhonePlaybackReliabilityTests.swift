@@ -7,6 +7,100 @@ import PlayerCore
 
 @MainActor
 final class PhonePlaybackReliabilityTests: XCTestCase {
+    private func playLessonWithNetworkFault(_ fault: HTTPPlaybackFixtureServer.RangeFault) async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        let source = try XCTUnwrap(fixture.savedURLs[fixture.aID])
+        let hash = try AppFiles.hash(source)
+        let server = try HTTPPlaybackFixtureServer(files: ["/practice.mp4": try Data(contentsOf: source)],
+                                                   rangeFaults: [fault])
+        let base = try await server.start()
+        addTeardownBlock { server.stop() }
+        let asset = AssetReference(driveID: "fixture", itemID: "sample", fileName: "practice.mp4",
+            byteSize: hash.size, sha256: hash.sha256, contentType: "video/mp4")
+        var lesson = MediaRecord(id: "elevitality:lesson:75", title: "Practice",
+                                 duration: 30, status: .ready, asset: asset)
+        lesson.lessonIntro = LessonIntro(sourceSHA256: hash.sha256, endSeconds: 4.25)
+        try fixture.library.install(LibraryCatalog(libraryID: "local:practice", media: [lesson],
+            playlists: [PlaylistRecord(id: fixture.playlist, name: "Practice", itemIDs: [lesson.id])]))
+        let cache = try PlaybackMediaCache(directory: fixture.temporary.appendingPathComponent("stream"), byteLimit: 1) { _ in
+            throw CatalogError.invalid("No complete lesson downloads")
+        }
+        var refreshes = 0
+        let service = fixture.own(PlaybackService(library: fixture.library, downloads: fixture.downloads,
+            cloud: fixture.cloud, bookmarkURL: fixture.bookmark, activateSession: {}, mediaCache: cache,
+            resolveRemote: { base.appendingPathComponent($0.fileName) },
+            refreshRemote: { refreshes += 1; return base.appendingPathComponent($0.fileName) }))
+        defer { service.pause() }
+        service.setAudioOnly(false)
+        service.setRepeatMode(.one)
+        service.skipLessonIntros = true
+        service.speakerSound = false
+        try await until { fixture.downloads.network.isConnected }
+        let started = CACurrentMediaTime()
+        service.start(playlistIDs: [fixture.playlist], at: lesson.id)
+        defer {
+            let counts = server.snapshot()
+            print("LESSON_RESUME \(fault) elapsedMs=\(Int((CACurrentMediaTime()-started)*1000)) refreshes=\(refreshes) ranges=\(counts.starts)")
+        }
+        try await until {
+            service.player.timeControlStatus == .playing &&
+                (service.player.currentItem?.currentTime().seconds ?? 0) > 4.45
+        }
+        let counts = server.snapshot()
+        XCTAssertEqual(counts.failedRanges, 1)
+        XCTAssertEqual(refreshes, 0, "A single dropped range must not tear down and reopen a playable lesson")
+        XCTAssertNotNil(service.player.currentItem.flatMap { LessonStream.attached(to: $0.asset) })
+        XCTAssertEqual(service.queue.currentID, lesson.id)
+        XCTAssertNil(service.message)
+        if case .disconnect(let count) = fault {
+            let first = try XCTUnwrap(counts.starts.first)
+            XCTAssertTrue(counts.starts.contains(first + count), "Resume at the first missing byte, including inside a page")
+        }
+    }
+
+    func testLessonResumesInterruptedRangeWithoutReopening() async throws {
+        try await playLessonWithNetworkFault(.disconnect(after: 1))
+    }
+
+    func testLessonRetriesTemporaryServiceFailureWithoutReopening() async throws {
+        try await playLessonWithNetworkFault(.unavailable)
+    }
+
+    func testLessonRecoversSilentConnectionBeforePlayerWatchdog() async throws {
+        try await playLessonWithNetworkFault(.unanswered)
+    }
+
+    func testBufferedLessonQuicklyResumesSystemPauseButHonorsUserAndInterruption() async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        let service = try await courseService(fixture)
+        defer { service.pause() }
+        let item = try XCTUnwrap(service.player.currentItem)
+        let before = item.currentTime().seconds
+        let start = CACurrentMediaTime()
+        service.player.pause() // AVPlayer stopped, without a user pause command.
+        try await until { service.player.timeControlStatus == .playing && item.currentTime().seconds > before + 0.1 }
+        let delay = CACurrentMediaTime() - start
+        print("LESSON_RESUME bufferedMs=\(Int(delay * 1000))")
+        XCTAssertLessThan(delay, 0.9, "Buffered lessons should not wait on an audio-session restart")
+        XCTAssertTrue(service.player.currentItem === item)
+        service.player.pause()
+        try await Task.sleep(for: .milliseconds(90))
+        service.pause()
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertFalse(service.wantsToPlay)
+        XCTAssertEqual(service.player.rate, 0)
+        service.play()
+        try await until { service.player.timeControlStatus == .playing }
+        service.handleInterruption(began: true)
+        try await Task.sleep(for: .milliseconds(480))
+        service.handleInterruption(began: false, shouldResume: false)
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertEqual(service.player.rate, 0)
+        XCTAssertFalse(service.wantsToPlay)
+    }
+
     /// Exercise actual range requests, the visible video surface and the default repeat mode.
     /// Delay URL resolution so a cold handoff cannot pass as a prepared one.
     func testHTTPRepeatedLessonSeeksAndReusesThePreparedNextLesson() async throws {

@@ -4,21 +4,30 @@ import Network
 /// Test-only, loopback-bound HTTP server. All state belongs to its serial queue;
 /// the only readable resources are the supplied, small synthetic fixture files.
 final class HTTPPlaybackFixtureServer: @unchecked Sendable {
+    enum RangeFault: Sendable {
+        case unanswered
+        case disconnect(after: Int)
+        case unavailable
+    }
     struct Counts {
         var requests = 0, ranges = 0, bytes = 0, stalled = 0
         var rangesByPath: [String: Int] = [:]
+        var failedRanges = 0
+        var starts: [Int] = []
     }
     private let queue = DispatchQueue(label: "HTTPPlaybackFixtureServer")
     private let listener: NWListener
     private let files: [String: Data]
     private let stalledPaths: Set<String>
+    private var rangeFaults: [RangeFault]
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var ready: CheckedContinuation<URL, Error>?
     private var counts = Counts()
 
-    init(files: [String: Data], stalledPaths: Set<String> = []) throws {
+    init(files: [String: Data], stalledPaths: Set<String> = [], rangeFaults: [RangeFault] = []) throws {
         self.files = files
         self.stalledPaths = stalledPaths
+        self.rangeFaults = rangeFaults
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         listener = try NWListener(using: parameters)
@@ -134,7 +143,24 @@ final class HTTPPlaybackFixtureServer: @unchecked Sendable {
             counts.rangesByPath[path, default: 0] += 1
             fields += "Content-Range: bytes \(lower)-\(upper - 1)/\(file.count)\r\n"
         }
-        let body = first[0] == "HEAD" ? Data() : file.subdata(in: lower..<upper)
+        var body = first[0] == "HEAD" ? Data() : file.subdata(in: lower..<upper)
+        if first[0] == "GET", rangeHeader != nil {
+            if counts.starts.count < 64 { counts.starts.append(lower) }
+            if !rangeFaults.isEmpty {
+                counts.failedRanges += 1
+                switch rangeFaults.removeFirst() {
+                case .unanswered:
+                    counts.stalled += 1
+                    return
+                case .disconnect(let count):
+                    // Advertise the whole range, then drop the connection mid-body.
+                    body = Data(body.prefix(count))
+                case .unavailable:
+                    send(connection, status: "503 Service Unavailable", fields: "Content-Length: 0\r\n", body: Data())
+                    return
+                }
+            }
+        }
         counts.bytes += body.count
         fields += "Accept-Ranges: bytes\r\nContent-Type: video/mp4\r\nContent-Length: \(upper - lower)\r\n"
         send(connection, status: status, fields: fields, body: body)

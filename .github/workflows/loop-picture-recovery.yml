@@ -226,6 +226,11 @@ jobs:
           }
           boot_simulator
           build_cases Fixed
+          run_checked LessonRecovery \
+            "$phone_rel/testBufferedLessonQuicklyResumesSystemPauseButHonorsUserAndInterruption" \
+            "$phone_rel/testLessonResumesInterruptedRangeWithoutReopening" \
+            "$phone_rel/testLessonRetriesTemporaryServiceFailureWithoutReopening" \
+            "$phone_rel/testLessonRecoversSilentConnectionBeforePlayerWatchdog" || exit 1
           run_checked LessonTransport \
             "$phone_rel/testHTTPRepeatedLessonSeeksAndReusesThePreparedNextLesson" \
             "$phone_rel/testLessonScrubPreviewsWhileHeldAndCommitsOnlyTheFinalTarget" \
