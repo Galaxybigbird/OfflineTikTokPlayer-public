@@ -16,7 +16,9 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         let server = try HTTPPlaybackFixtureServer(files: ["/practice.mp4": try Data(contentsOf: source)],
                                                    rangeFaults: repeated ? [fault, fault] : [fault])
         let base = try await server.start()
-        addTeardownBlock { server.stop() }
+        // Close an unanswered socket before the test owner joins the asset
+        // preparation task. A timeout in one case must not poison the next.
+        defer { server.stop() }
         let asset = AssetReference(driveID: "fixture", itemID: "sample", fileName: "practice.mp4",
             byteSize: hash.size, sha256: hash.sha256, contentType: "video/mp4")
         var lesson = MediaRecord(id: "elevitality:lesson:75", title: "Practice",
@@ -78,7 +80,7 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         try await playLessonWithNetworkFault(.unavailable, repeated: true)
     }
 
-    func testLessonRecoversSilentConnectionBeforePlayerWatchdog() async throws {
+    func testUnansweredLessonRangeRecoversBeforePlayerWatchdog() async throws {
         try await playLessonWithNetworkFault(.unanswered)
     }
 
@@ -90,7 +92,7 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         let server = try HTTPPlaybackFixtureServer(files: ["/motion.mp4": try Data(contentsOf: source)],
             rangeFaults: [.disconnect(after: 16384)], holdCutIn: 1_048_576..<3_670_016)
         let base = try await server.start()
-        addTeardownBlock { server.stop() }
+        defer { server.stop() }
         let asset = AssetReference(driveID: "fixture", itemID: "motion", fileName: "motion.mp4",
             byteSize: hash.size, sha256: hash.sha256, contentType: "video/mp4")
         let duration = try await AVURLAsset(url: source).load(.duration)

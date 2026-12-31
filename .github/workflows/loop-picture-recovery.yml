@@ -232,7 +232,7 @@ jobs:
             "$phone_rel/testLessonResumesInterruptedRangeWithoutReopening" \
             "$phone_rel/testLessonRetriesTemporaryServiceFailureWithoutReopening" \
             "$phone_rel/testPersistentLessonFailureFallsBackAfterBoundedRetry" \
-            "$phone_rel/testLessonRecoversSilentConnectionBeforePlayerWatchdog" || exit 1
+            "$phone_rel/testUnansweredLessonRangeRecoversBeforePlayerWatchdog" || exit 1
           run_checked LessonTransport \
             "$phone_rel/testHTTPRepeatedLessonSeeksAndReusesThePreparedNextLesson" \
             "$phone_rel/testLessonScrubPreviewsWhileHeldAndCommitsOnlyTheFinalTarget" \
