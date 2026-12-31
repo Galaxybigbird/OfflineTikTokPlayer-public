@@ -7,13 +7,14 @@ import PlayerCore
 
 @MainActor
 final class PhonePlaybackReliabilityTests: XCTestCase {
-    private func playLessonWithNetworkFault(_ fault: HTTPPlaybackFixtureServer.RangeFault) async throws {
+    private func playLessonWithNetworkFault(_ fault: HTTPPlaybackFixtureServer.RangeFault,
+                                            repeated: Bool = false) async throws {
         let fixture = try await SelectionVideoFixture(test: self)
         defer { fixture.remove() }
         let source = try XCTUnwrap(fixture.savedURLs[fixture.aID])
         let hash = try AppFiles.hash(source)
         let server = try HTTPPlaybackFixtureServer(files: ["/practice.mp4": try Data(contentsOf: source)],
-                                                   rangeFaults: [fault])
+                                                   rangeFaults: repeated ? [fault, fault] : [fault])
         let base = try await server.start()
         addTeardownBlock { server.stop() }
         let asset = AssetReference(driveID: "fixture", itemID: "sample", fileName: "practice.mp4",
@@ -48,9 +49,15 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
                 (service.player.currentItem?.currentTime().seconds ?? 0) > 4.45
         }
         let counts = server.snapshot()
-        XCTAssertEqual(counts.failedRanges, 1)
-        XCTAssertEqual(refreshes, 0, "A single dropped range must not tear down and reopen a playable lesson")
-        XCTAssertNotNil(service.player.currentItem.flatMap { LessonStream.attached(to: $0.asset) })
+        XCTAssertEqual(counts.failedRanges, repeated ? 2 : 1)
+        let stream = service.player.currentItem.flatMap { LessonStream.attached(to: $0.asset) }
+        if repeated {
+            XCTAssertEqual(refreshes, 1, "Bound the retry and fall back to a fresh direct link")
+            XCTAssertNil(stream)
+        } else {
+            XCTAssertEqual(refreshes, 0, "A single dropped range must not tear down and reopen a playable lesson")
+            XCTAssertNotNil(stream)
+        }
         XCTAssertEqual(service.queue.currentID, lesson.id)
         XCTAssertNil(service.message)
         if case .disconnect(let count) = fault {
@@ -67,8 +74,68 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         try await playLessonWithNetworkFault(.unavailable)
     }
 
+    func testPersistentLessonFailureFallsBackAfterBoundedRetry() async throws {
+        try await playLessonWithNetworkFault(.unavailable, repeated: true)
+    }
+
     func testLessonRecoversSilentConnectionBeforePlayerWatchdog() async throws {
         try await playLessonWithNetworkFault(.unanswered)
+    }
+
+    func testMidPlaybackDisconnectKeepsLessonPictureClockAndPlayerItem() async throws {
+        let fixture = try await SelectionVideoFixture(test: self)
+        defer { fixture.remove() }
+        let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "test-motion-1080", withExtension: "mp4"))
+        let hash = try AppFiles.hash(source)
+        let server = try HTTPPlaybackFixtureServer(files: ["/motion.mp4": try Data(contentsOf: source)],
+            rangeFaults: [.disconnect(after: 16384)], holdCutIn: 1_048_576..<3_670_016)
+        let base = try await server.start()
+        addTeardownBlock { server.stop() }
+        let asset = AssetReference(driveID: "fixture", itemID: "motion", fileName: "motion.mp4",
+            byteSize: hash.size, sha256: hash.sha256, contentType: "video/mp4")
+        let duration = try await AVURLAsset(url: source).load(.duration)
+        let lesson = MediaRecord(id: "elevitality:lesson:77", title: "Practice",
+                                 duration: duration.seconds, status: .ready, asset: asset)
+        try fixture.library.install(LibraryCatalog(libraryID: "local:practice", media: [lesson],
+            playlists: [PlaylistRecord(id: fixture.playlist, name: "Practice", itemIDs: [lesson.id])]))
+        let cache = try PlaybackMediaCache(directory: fixture.temporary.appendingPathComponent("stream"), byteLimit: 1) { _ in
+            throw CatalogError.invalid("A stream must not require a complete download")
+        }
+        var refreshes = 0
+        let service = fixture.own(PlaybackService(library: fixture.library, downloads: fixture.downloads,
+            cloud: fixture.cloud, bookmarkURL: fixture.bookmark, activateSession: {}, mediaCache: cache,
+            resolveRemote: { base.appendingPathComponent($0.fileName) },
+            refreshRemote: { refreshes += 1; return base.appendingPathComponent($0.fileName) }))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let oldKey = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene), host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        service.surface.frame = host.view.bounds
+        host.view.addSubview(service.surface)
+        host.view.layoutIfNeeded()
+        defer { service.pause(); window.isHidden = true; window.rootViewController = nil; oldKey?.makeKey() }
+        defer {
+            let counts = server.snapshot()
+            print("LESSON_RESUME midplay cut=\(counts.cutOffset ?? -1) refreshes=\(refreshes) ranges=\(counts.starts)")
+        }
+        service.setAudioOnly(false)
+        service.setRepeatMode(.one)
+        service.speakerSound = false
+        try await until { fixture.downloads.network.isConnected }
+        service.start(playlistIDs: [fixture.playlist], at: lesson.id)
+        try await until { service.player.timeControlStatus == .playing &&
+            (service.debugDisplayedVideoPositionSeconds ?? 0) > 0.12 && server.snapshot().cutOffset != nil }
+        let active = try XCTUnwrap(service.player.currentItem)
+        let cut = try XCTUnwrap(server.snapshot().cutOffset)
+        server.releaseCut()
+        try await until { service.player.timeControlStatus == .playing &&
+            (service.debugDisplayedVideoPositionSeconds ?? 0) > 4.1 }
+        XCTAssertTrue(server.snapshot().starts.contains(cut), "Continue after the last byte received from the original request")
+        XCTAssertTrue(service.player.currentItem === active, "A brief outage should not replace the playing decoder")
+        XCTAssertGreaterThan(active.currentTime().seconds, 4)
+        XCTAssertEqual(service.queue.currentID, lesson.id)
+        XCTAssertEqual(refreshes, 0)
     }
 
     func testBufferedLessonQuicklyResumesSystemPauseButHonorsUserAndInterruption() async throws {

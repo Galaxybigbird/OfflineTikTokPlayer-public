@@ -14,20 +14,26 @@ final class HTTPPlaybackFixtureServer: @unchecked Sendable {
         var rangesByPath: [String: Int] = [:]
         var failedRanges = 0
         var starts: [Int] = []
+        var cutOffset: Int?
     }
     private let queue = DispatchQueue(label: "HTTPPlaybackFixtureServer")
     private let listener: NWListener
     private let files: [String: Data]
     private let stalledPaths: Set<String>
     private var rangeFaults: [RangeFault]
+    private let holdCutIn: Range<Int>?
+    private var cutReleased = false
+    private var heldCut: (NWConnection, String, String, Data)?
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var ready: CheckedContinuation<URL, Error>?
     private var counts = Counts()
 
-    init(files: [String: Data], stalledPaths: Set<String> = [], rangeFaults: [RangeFault] = []) throws {
+    init(files: [String: Data], stalledPaths: Set<String> = [], rangeFaults: [RangeFault] = [],
+         holdCutIn: Range<Int>? = nil) throws {
         self.files = files
         self.stalledPaths = stalledPaths
         self.rangeFaults = rangeFaults
+        self.holdCutIn = holdCutIn
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         listener = try NWListener(using: parameters)
@@ -67,8 +73,19 @@ final class HTTPPlaybackFixtureServer: @unchecked Sendable {
 
     func snapshot() -> Counts { queue.sync { counts } }
 
+    func releaseCut() {
+        queue.sync {
+            cutReleased = true
+            if let (connection, status, fields, bytes) = heldCut {
+                heldCut = nil
+                send(connection, status: status, fields: fields, body: bytes)
+            }
+        }
+    }
+
     func stop() {
         queue.sync {
+            heldCut = nil
             listener.cancel()
             for connection in connections.values { connection.cancel() }
             connections.removeAll()
@@ -146,7 +163,7 @@ final class HTTPPlaybackFixtureServer: @unchecked Sendable {
         var body = first[0] == "HEAD" ? Data() : file.subdata(in: lower..<upper)
         if first[0] == "GET", rangeHeader != nil {
             if counts.starts.count < 64 { counts.starts.append(lower) }
-            if !rangeFaults.isEmpty {
+            if !rangeFaults.isEmpty, holdCutIn?.contains(lower) != false {
                 counts.failedRanges += 1
                 switch rangeFaults.removeFirst() {
                 case .unanswered:
@@ -155,6 +172,7 @@ final class HTTPPlaybackFixtureServer: @unchecked Sendable {
                 case .disconnect(let count):
                     // Advertise the whole range, then drop the connection mid-body.
                     body = Data(body.prefix(count))
+                    counts.cutOffset = lower + body.count
                 case .unavailable:
                     send(connection, status: "503 Service Unavailable", fields: "Content-Length: 0\r\n", body: Data())
                     return
@@ -163,6 +181,10 @@ final class HTTPPlaybackFixtureServer: @unchecked Sendable {
         }
         counts.bytes += body.count
         fields += "Accept-Ranges: bytes\r\nContent-Type: video/mp4\r\nContent-Length: \(upper - lower)\r\n"
+        if holdCutIn != nil, !cutReleased, first[0] == "GET", body.count < upper - lower {
+            heldCut = (connection, status, fields, body)
+            return
+        }
         send(connection, status: status, fields: fields, body: body)
     }
 
