@@ -1,5 +1,5 @@
 name: Experimental owner phone build
-run-name: Owner-only lesson seeking and faster navigation (Build 40.10)
+run-name: Owner-only lesson playback continuity and stall recovery (Build 40.11)
 on:
   workflow_dispatch:
     inputs:
@@ -48,7 +48,7 @@ jobs:
       - name: Read frozen playback candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 9e98c75dcfd5dc8aacb1786e1b26136341062f08
+          ref: 975edb1b6a3fe3f2f5e563b46bea5a5984429396
           fetch-depth: 2
           path: candidate
           persist-credentials: false
@@ -79,7 +79,7 @@ jobs:
       - name: Read frozen playback candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 9e98c75dcfd5dc8aacb1786e1b26136341062f08
+          ref: 975edb1b6a3fe3f2f5e563b46bea5a5984429396
           fetch-depth: 2
           path: candidate
           persist-credentials: false
