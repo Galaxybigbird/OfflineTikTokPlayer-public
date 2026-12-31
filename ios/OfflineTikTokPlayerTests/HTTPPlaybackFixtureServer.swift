@@ -191,11 +191,12 @@ final class HTTPPlaybackFixtureServer: @unchecked Sendable {
             heldCut = (connection, status, fields, body)
             return
         }
-        send(connection, status: status, fields: fields, body: body)
+        send(connection, status: status, fields: fields, body: body,
+             dropAfterPrefix: first[0] == "GET" && body.count < upper - lower)
     }
 
     private func send(_ connection: NWConnection, status: String, fields: String, body: Data,
-                      leaveSocketOpen: Bool = false, pacePrefix: Bool = false) {
+                      leaveSocketOpen: Bool = false, pacePrefix: Bool = false, dropAfterPrefix: Bool = false) {
         var payload = Data("HTTP/1.1 \(status)\r\n\(fields)Connection: close\r\n\r\n".utf8)
         if leaveSocketOpen {
             // Send a valid prefix and then go silent, without a TCP close.
@@ -220,6 +221,16 @@ final class HTTPPlaybackFixtureServer: @unchecked Sendable {
             return
         }
         payload.append(body)
+        if dropAfterPrefix {
+            // Let URLSession receive the one-byte probe before the disconnect.
+            // With an immediate FIN it can legitimately receive zero bytes.
+            connection.send(content: payload, completion: .contentProcessed { [weak self] _ in
+                self?.queue.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
+                    self?.close(connection)
+                }
+            })
+            return
+        }
         connection.send(content: payload, contentContext: .finalMessage, isComplete: true,
             completion: .contentProcessed { [weak self] _ in self?.close(connection) })
     }

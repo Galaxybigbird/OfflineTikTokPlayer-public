@@ -13,6 +13,7 @@ final class LessonStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
         let range: Range<Int64>
         let isRetry: Bool
         var cursor: Int64
+        var bodyDeadline: DispatchTime?
     }
     private static let scheme = "offline-lesson"
     private final class Association: Sendable {}
@@ -170,6 +171,20 @@ final class LessonStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
         }
     }
 
+    // Once a response is delivering bytes, don't wait for the initial
+    // connection timeout if it freezes. Keep one pending check per task.
+    // Completed loads, seeks and navigation retire the task in serve().
+    private func checkBodyProgress(_ id: Int, at deadline: DispatchTime) {
+        queue.asyncAfter(deadline: deadline) { [weak self] in
+            guard let self, let flight = self.flights[id], let next = flight.bodyDeadline else { return }
+            if next > .now() {
+                self.checkBodyProgress(id, at: next)
+            } else {
+                self.fail(flight.task, retryAfter: 0)
+            }
+        }
+    }
+
     private func hasDemand(in range: Range<Int64>) -> Bool {
         requests.values.contains { request in
             guard !request.isCancelled, !request.isFinished, let data = request.dataRequest else { return false }
@@ -222,10 +237,17 @@ final class LessonStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
             completionHandler(.allow)
         }
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            guard let owner, let flight = owner.flights[dataTask.taskIdentifier] else { return }
+            let id = dataTask.taskIdentifier
+            guard let owner, var flight = owner.flights[id], !data.isEmpty else { return }
             guard Int64(data.count) <= flight.range.upperBound - flight.cursor,
                   owner.window.append(data, at: flight.cursor) else { owner.fail(dataTask); return }
-            owner.flights[dataTask.taskIdentifier]?.cursor += Int64(data.count)
+            flight.cursor += Int64(data.count)
+            if !flight.isRetry, flight.cursor < flight.range.upperBound {
+                let next = DispatchTime.now() + .milliseconds(850)
+                if flight.bodyDeadline == nil { owner.checkBodyProgress(id, at: next) }
+                flight.bodyDeadline = next
+            }
+            owner.flights[id] = flight
             owner.serve()
         }
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
