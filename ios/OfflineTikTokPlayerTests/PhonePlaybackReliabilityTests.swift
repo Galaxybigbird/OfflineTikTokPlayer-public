@@ -92,7 +92,11 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         try await exerciseMidPlaybackCut(silent: true)
     }
 
-    private func exerciseMidPlaybackCut(silent: Bool) async throws {
+    func testMidPlaybackProgressExtendsTheIdleDeadline() async throws {
+        try await exerciseMidPlaybackCut(silent: true, paced: true)
+    }
+
+    private func exerciseMidPlaybackCut(silent: Bool, paced: Bool = false) async throws {
         let fixture = try await SelectionVideoFixture(test: self)
         defer { fixture.remove() }
         let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "test-motion-1080", withExtension: "mp4"))
@@ -128,7 +132,7 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         var longestGap = 0.0
         defer {
             let counts = server.snapshot()
-            print("LESSON_RESUME midplay silent=\(silent) gapMs=\(Int(longestGap * 1000)) cut=\(counts.cutOffset ?? -1) refreshes=\(refreshes) ranges=\(counts.starts)")
+            print("LESSON_RESUME midplay silent=\(silent) paced=\(paced) gapMs=\(Int(longestGap * 1000)) retryMs=\(Int((counts.retryDelay ?? -1) * 1000)) cut=\(counts.cutOffset ?? -1) refreshes=\(refreshes) ranges=\(counts.starts)")
         }
         service.setAudioOnly(false)
         service.setRepeatMode(.one)
@@ -141,7 +145,7 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
         let cut = try XCTUnwrap(server.snapshot().cutOffset)
         var lastFrame = service.debugDisplayedVideoPositionSeconds ?? 0
         var lastChange = CACurrentMediaTime()
-        server.releaseCut(leaveSocketOpen: silent)
+        server.releaseCut(leaveSocketOpen: silent, pacePrefix: paced)
         try await until {
             let now = CACurrentMediaTime()
             let frame = service.debugDisplayedVideoPositionSeconds ?? 0
@@ -150,6 +154,10 @@ final class PhonePlaybackReliabilityTests: XCTestCase {
             return service.player.timeControlStatus == .playing && frame > 4.1
         }
         XCTAssertEqual(server.snapshot().stalled, silent ? 1 : 0)
+        if silent {
+            let delay = try XCTUnwrap(server.snapshot().retryDelay, "The full prefix must arrive before retry")
+            XCTAssertLessThan(delay, 1.65, "Restart an interrupted transfer before the slow initial request deadline")
+        }
         XCTAssertLessThan(longestGap, 2.5, "A single silent response must not freeze playback until the source watchdog")
         XCTAssertTrue(server.snapshot().starts.contains(cut), "Continue after the last byte received from the original request")
         XCTAssertTrue(service.player.currentItem === active, "A brief outage should not replace the playing decoder")

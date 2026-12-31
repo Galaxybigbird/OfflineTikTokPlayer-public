@@ -15,6 +15,7 @@ final class HTTPPlaybackFixtureServer: @unchecked Sendable {
         var failedRanges = 0
         var starts: [Int] = []
         var cutOffset: Int?
+        var retryDelay: TimeInterval?
     }
     private let queue = DispatchQueue(label: "HTTPPlaybackFixtureServer")
     private let listener: NWListener
@@ -23,6 +24,7 @@ final class HTTPPlaybackFixtureServer: @unchecked Sendable {
     private var rangeFaults: [RangeFault]
     private let holdCutIn: Range<Int>?
     private var cutReleased = false
+    private var lastPrefixAt: TimeInterval?
     private var heldCut: (NWConnection, String, String, Data)?
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var ready: CheckedContinuation<URL, Error>?
@@ -73,12 +75,13 @@ final class HTTPPlaybackFixtureServer: @unchecked Sendable {
 
     func snapshot() -> Counts { queue.sync { counts } }
 
-    func releaseCut(leaveSocketOpen: Bool = false) {
+    func releaseCut(leaveSocketOpen: Bool = false, pacePrefix: Bool = false) {
         queue.sync {
             cutReleased = true
             if let (connection, status, fields, bytes) = heldCut {
                 heldCut = nil
-                send(connection, status: status, fields: fields, body: bytes, leaveSocketOpen: leaveSocketOpen)
+                send(connection, status: status, fields: fields, body: bytes,
+                     leaveSocketOpen: leaveSocketOpen, pacePrefix: pacePrefix)
             }
         }
     }
@@ -163,6 +166,9 @@ final class HTTPPlaybackFixtureServer: @unchecked Sendable {
         var body = first[0] == "HEAD" ? Data() : file.subdata(in: lower..<upper)
         if first[0] == "GET", rangeHeader != nil {
             if counts.starts.count < 64 { counts.starts.append(lower) }
+            if lower == counts.cutOffset, let lastPrefixAt, counts.retryDelay == nil {
+                counts.retryDelay = ProcessInfo.processInfo.systemUptime - lastPrefixAt
+            }
             if !rangeFaults.isEmpty, holdCutIn?.contains(lower) != false {
                 counts.failedRanges += 1
                 switch rangeFaults.removeFirst() {
@@ -189,15 +195,31 @@ final class HTTPPlaybackFixtureServer: @unchecked Sendable {
     }
 
     private func send(_ connection: NWConnection, status: String, fields: String, body: Data,
-                      leaveSocketOpen: Bool = false) {
+                      leaveSocketOpen: Bool = false, pacePrefix: Bool = false) {
         var payload = Data("HTTP/1.1 \(status)\r\n\(fields)Connection: close\r\n\r\n".utf8)
-        payload.append(body)
         if leaveSocketOpen {
             // Send a valid prefix and then go silent, without a TCP close.
             counts.stalled += 1
+            let part = pacePrefix ? body.count / 4 : 0
+            payload.append(body.prefix(body.count - 2 * part))
+            if part == 0 { lastPrefixAt = ProcessInfo.processInfo.systemUptime }
             connection.send(content: payload, completion: .contentProcessed { _ in })
+            // A healthy range can take longer than the idle threshold in total.
+            // Each burst must extend the deadline before silence begins.
+            if part > 0 {
+                for index in 1...2 {
+                    let end = body.count - (2 - index) * part
+                    queue.asyncAfter(deadline: .now() + 0.5 * Double(index)) { [weak self] in
+                        guard let self, self.connections[ObjectIdentifier(connection)] != nil else { return }
+                        if index == 2 { self.lastPrefixAt = ProcessInfo.processInfo.systemUptime }
+                        connection.send(content: body.subdata(in: (end - part)..<end),
+                                        completion: .contentProcessed { _ in })
+                    }
+                }
+            }
             return
         }
+        payload.append(body)
         connection.send(content: payload, contentContext: .finalMessage, isComplete: true,
             completion: .contentProcessed { [weak self] _ in self?.close(connection) })
     }

@@ -229,6 +229,7 @@ jobs:
           run_checked LessonRecovery \
             "$phone_rel/testMidPlaybackDisconnectKeepsLessonPictureClockAndPlayerItem" \
             "$phone_rel/testMidPlaybackSilentConnectionResumesPictureWithoutUserInput" \
+            "$phone_rel/testMidPlaybackProgressExtendsTheIdleDeadline" \
             "$phone_rel/testBufferedLessonQuicklyResumesSystemPauseButHonorsUserAndInterruption" \
             "$phone_rel/testLessonResumesInterruptedRangeWithoutReopening" \
             "$phone_rel/testLessonRetriesTemporaryServiceFailureWithoutReopening" \
